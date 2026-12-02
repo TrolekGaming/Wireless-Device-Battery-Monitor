@@ -23,6 +23,8 @@ use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
 use crate::device::{DeviceKind, DeviceStatus, PollContext};
+use crate::drivers::compx_extra::is_dp_novus_se;
+use crate::hid;
 use crate::hid::{HidColl, HidDev};
 use crate::util::Deadline;
 
@@ -46,9 +48,10 @@ struct Product {
 const fn p(vid: u16, pid: u16, name: &'static str, group: &'static str, cable: bool) -> Product {
     Product { vid, pid, name, group, cable }
 }
-
-const PRODUCTS: [Product; 87] = [
+const PRODUCTS: [Product; 89] = [
     p(0x3554, 0xF5BC, "Dark Project ME5 Pro", "darkproject-me5", false),
+    p(0x3554, 0xFB08, "Dark Project Novus SE", "3554:fb08", false),
+    p(0x3554, 0xFB09, "Dark Project Novus SE", "3554:fb08", true),
     // Redragon M916 family (K1NG), also Machenike's L7 Air 4K: receiver and cable, the same 08 04
     // read tested on an M916-ULT by MouseBatteryIndicator
     // (github.com/yassine-akkari/MouseBatteryIndicator, README "Protocol").
@@ -331,6 +334,19 @@ pub fn poll(ctx: &mut PollContext) {
         };
         if !due {
             continue;
+        }
+        // IO Aurora and Dark Project Novus SE share the same VID/PID (3554:FB08).
+        //
+        // Dark Project Novus SE performs better with the protocol implemented in
+        // compx.rs, so only allow it to be handled here. Skip all other devices
+        // sharing the same VID/PID to avoid interfering with IO Aurora detection.
+        if vid == 0x3554 && pid == 0xFB08 {
+            let product = colls.iter().map(hid::product_string).collect::<Vec<_>>().join(" ");
+            if prod.name.starts_with("Dark Project Novus SE") {
+                if !is_dp_novus_se(&product) {
+                    continue;
+                }
+            }
         }
         let reading = colls.iter().find_map(read);
         {

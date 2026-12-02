@@ -57,7 +57,7 @@ struct Product {
     cable: bool,
 }
 
-const PRODUCTS: [Product; 17] = [
+const PRODUCTS: [Product; 16] = [
     Product { vid: 0x3554, pid: 0xF5F7, name: "Scyrox V6 / V8", key: "scyrox:v6v8", cable: false },
     Product { vid: 0x3554, pid: 0xF5F6, name: "Scyrox V6 / V8", key: "scyrox:v6v8", cable: true },
     Product { vid: 0x373B, pid: 0x101B, name: "ATK 8K mouse", key: "compx:373b:101b", cable: false },
@@ -68,7 +68,6 @@ const PRODUCTS: [Product; 17] = [
     Product { vid: 0x3554, pid: 0xF575, name: "Gravastar Mercury X", key: "compx:3554:f575", cable: false },
     Product { vid: 0x3554, pid: 0xF50D, name: "LAMZU mouse", key: "compx:3554:f50d", cable: false },
     Product { vid: 0x3554, pid: 0xFB08, name: "IO Aurora", key: "compx:3554:fb08", cable: false },
-    Product { vid: 0x3554, pid: 0xFB09, name: "Dark Project Novus SE", key: "compx:3554:fb08", cable: true},
     Product { vid: 0x3554, pid: 0xFB5A, name: "Red Square Kiro", key: "compx:3554:fb5a", cable: false },
     Product { vid: 0x3554, pid: 0xFB49, name: "VGN DragonFly F2 Ultra+", key: "compx:3554:fb49", cable: false },
     // VGN DragonFly F2 Pro Max (#524): the same collections; the status and power frames checked on
@@ -156,12 +155,12 @@ fn read(c: &HidColl) -> Option<Reading> {
 /// Recognises whether a receiver's product string names IO Aurora or Dark Project Novus SE.
 /// Both share VID 0x3554 / PID 0xFB08, so the USB product string is the only thing that
 /// distinguishes them; an empty / unrecognised string keeps the historical default (IO Aurora).
-pub fn name_from_product_string(product: &str) -> Option<&'static str> {
+pub fn is_dp_novus_se(product: &str) -> bool {
     let p = product.to_lowercase();
     if p.contains("dark project") && p.contains("novus se") {
-        Some("Dark Project Novus SE")
+        true
     } else {
-        Some("IO Aurora")
+        false
     }
 }
 
@@ -179,14 +178,19 @@ pub fn poll(ctx: &mut PollContext) {
         if colls.is_empty() {
             continue;
         }
-        // IO Aurora and Dark Project Novus SE share VID/PID 3554:FB08; tell them apart by the
-        // USB product string (Dark Project's dongle names itself "Dark Project ...").
-        let name = if vid == 0x3554 && pid == 0xFB08 {
+        // IO Aurora and Dark Project Novus SE share the same VID/PID (3554:FB08).
+        // Distinguish them using the USB product string, as Dark Project devices
+        // identify themselves with a "Dark Project ..." prefix.
+        //
+        // Dark Project Novus SE performs better with the protocol implemented in
+        // compx.rs, which has already been tested and verified to work correctly.
+        // Skip it here to ensure it is handled by the dedicated implementation.
+        if vid == 0x3554 && pid == 0xFB08 {
             let product = colls.iter().map(hid::product_string).collect::<Vec<_>>().join(" ");
-            name_from_product_string(&product).unwrap_or(p.name)
-        } else {
-            p.name
-        };
+            if is_dp_novus_se(&product) {
+                continue;
+            }
+        }
         let due = {
             let mut g = NEXT_TRY.lock().unwrap_or_else(|e| e.into_inner());
             g.get_or_insert_with(HashMap::new).get(&(vid, pid)).is_none_or(|t| Instant::now() >= *t)
@@ -203,7 +207,7 @@ pub fn poll(ctx: &mut PollContext) {
         }
         let base = DeviceStatus {
             key: key.clone(),
-            name: name.into(),
+            name: p.name.into(),
             kind: DeviceKind::Mouse,
             via: if p.cable { "USB cable" } else { "2.4 GHz receiver" }.into(),
             hw: Some((vid, pid)),
