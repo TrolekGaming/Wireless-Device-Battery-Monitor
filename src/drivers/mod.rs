@@ -53,6 +53,7 @@ pub mod darmoshark_m3pro;
 pub mod drivercore;
 pub mod eightbitdo;
 pub mod endorfy;
+pub mod endorfy_mouse_app;
 pub mod endgame_4k;
 pub mod endgame_we;
 pub mod evision;
