@@ -469,8 +469,9 @@ fn unregister_app(ed: &Edition, log: &Log, dir: &Path, removed: &mut Vec<String>
         use std::os::windows::process::CommandExt;
         let cmd =
             format!("ping -n 6 127.0.0.1 >nul & del /f /q \"{}\" & rmdir \"{}\" & rmdir \"{}\"", setup.display(), dir.display(), Edition::root_dir().display());
-        // CREATE_NO_WINDOW | DETACHED_PROCESS
-        match std::process::Command::new("cmd").arg("/c").raw_arg(&cmd).creation_flags(0x0800_0000 | 0x0000_0008).spawn() {
+        // CREATE_NO_WINDOW alone: with DETACHED_PROCESS it is ignored, and ping opened a window of
+        // its own.
+        match std::process::Command::new("cmd").arg("/c").raw_arg(&cmd).current_dir(std::env::temp_dir()).creation_flags(0x0800_0000).spawn() {
             Ok(_) => {
                 log.ok(format!("{} will be deleted a few seconds after this window closes", setup.display()));
                 removed.push(format!("setup     {}", setup.display()));

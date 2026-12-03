@@ -2,7 +2,7 @@
 //! whose "Modify DPI" menu item was chosen. It only looks like the chip turned into an input
 //! field: the chip itself is drawn pixels on a layered, never-activated popup and cannot own
 //! a native edit control, so this is a small topmost window over it. It takes the keyboard,
-//! Enter saves (class 04, command 06 on a worker thread), Esc or losing focus cancels.
+//! Enter saves (Razer or Logitech write on a worker thread), Esc or losing focus cancels.
 //!
 //! Runs inside the taskbar process: the window shares its message loop.
 use std::cell::RefCell;
@@ -196,7 +196,7 @@ impl Editor {
         }
         let (vid, pid, slot, key) = (self.vid, self.pid, self.slot, self.key.clone());
         crate::window_results::spawn(self.owner, self.msg, move || {
-            let dpi = crate::drivers::razer::set_dpi_value(vid, pid, slot, v);
+            let dpi = if vid == 0x046D { crate::drivers::logitech::set_dpi(&key, v) } else { crate::drivers::razer::set_dpi_value(vid, pid, slot, v) };
             crate::drivers::razer::BUSY.store(false, std::sync::atomic::Ordering::Relaxed);
             (key, dpi)
         });

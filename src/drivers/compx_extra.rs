@@ -10,6 +10,8 @@
 //! * ATK mice on the "ATK Mouse 8K Dongle" 373B:101B (ATK Fire X 8K and other ATK 8K mice). Listed on
 //!   the same frame by HaloBattery (providers/pulsar.py, CHANGELOG) and BrimDeck (ATK receivers);
 //!   its collections are the CompX family's (FF02:0002 plus FF03..FF06).
+//! * ATK "Wireless mouse 8k dongle" 373B:111A, verified with an ATK U2 Ultra on Windows.
+//!   Its FF02:0002 collection has 17-byte Input and Output report 08 and no Feature reports.
 //! * Mice on CompX's newer receivers with the same collections (FF02:0002 17/17 on interface 1 plus
 //!   FF03..FF05): Gravastar Mercury X 3554:F575 (issue #170, read by the original C++ BatteryHub's
 //!   Kysona driver, GPL-3.0, src/drivers/kysona.cpp, which sends this frame to every 3554 receiver
@@ -44,6 +46,7 @@ use crate::hid::{self, HidColl, HidDev};
 use crate::util::Deadline;
 
 const LEN: u16 = 17;
+const ATK_111A: (u16, u16) = (0x373B, 0x111A);
 const REPLY_MS: u64 = 300;
 /// Nothing answered at all: ask again only after this (the entry stays, disconnected).
 const SILENT_QUERY_EVERY: Duration = Duration::from_secs(60);
@@ -57,10 +60,11 @@ struct Product {
     cable: bool,
 }
 
-const PRODUCTS: [Product; 17] = [
+const PRODUCTS: [Product; 18] = [
     Product { vid: 0x3554, pid: 0xF5F7, name: "Scyrox V6 / V8", key: "scyrox:v6v8", cable: false },
     Product { vid: 0x3554, pid: 0xF5F6, name: "Scyrox V6 / V8", key: "scyrox:v6v8", cable: true },
     Product { vid: 0x373B, pid: 0x101B, name: "ATK 8K mouse", key: "compx:373b:101b", cable: false },
+    Product { vid: ATK_111A.0, pid: ATK_111A.1, name: "ATK 8K mouse", key: "compx:373b:111a", cable: false },
     // "Wireless mouse 8k dongle-L": ATK A9 Ultimate (HaloBattery providers/pulsar.py), ATK F1 V2
     // (issue #130); BatteryTray (MIT, src/providers/oem_mouse.rs) reads it with the same frame.
     Product { vid: 0x373B, pid: 0x11D9, name: "ATK 8K mouse", key: "compx:373b:11d9", cable: false },
@@ -144,13 +148,36 @@ fn query<T>(d: &HidDev, cmd: u8, parse: fn(&[u8]) -> Option<T>) -> Option<T> {
     None
 }
 
+fn battery_collection(c: &HidColl, cable: bool) -> bool {
+    let interface_matches = if (c.vid, c.pid) == ATK_111A { c.iface == 1 && c.feat_len() == 0 } else { cable || c.iface == 1 };
+    interface_matches && c.page() == 0xFF02 && c.usage() == 0x0002 && c.in_len() == LEN && c.out_len() == LEN
+}
+
+fn checked_atk_111a_reply(r: &[u8], min_payload: u8) -> Option<&[u8]> {
+    // The status and echoed address must be zero. In the measured power reply, the declared
+    // payload counts the two battery fields, and millivolts follow those bytes.
+    (r.len() == usize::from(LEN) && r[2..5] == [0, 0, 0] && (min_payload..=10).contains(&r[5])).then_some(r)
+}
+
+fn parse_atk_111a_status(r: &[u8]) -> Option<bool> {
+    parse_status(checked_atk_111a_reply(r, 1)?)
+}
+
+fn parse_atk_111a_power(r: &[u8]) -> Option<(i32, bool, i32)> {
+    parse_power(checked_atk_111a_reply(r, 2)?)
+}
+
 fn read(c: &HidColl) -> Option<Reading> {
     let d = HidDev::open(c)?;
-    let linked = query(&d, CMD_STATUS, parse_status);
+    let atk_111a = (c.vid, c.pid) == ATK_111A;
+    if atk_111a && !d.supports_io_report(0x08) {
+        return None;
+    }
+    let linked = query(&d, CMD_STATUS, if atk_111a { parse_atk_111a_status } else { parse_status });
     if linked == Some(false) {
         return Some(Reading::Away);
     }
-    combine(linked, query(&d, CMD_POWER, parse_power))
+    combine(linked, query(&d, CMD_POWER, if atk_111a { parse_atk_111a_power } else { parse_power }))
 }
 
 /// Recognises whether a receiver's product string names IO Aurora or Dark Project Novus SE.
@@ -175,7 +202,7 @@ pub fn poll(ctx: &mut PollContext) {
         if ctx.is_claimed(vid, pid) {
             continue;
         }
-        let colls = ctx.find(vid, pid, |c| (p.cable || c.iface == 1) && c.page() == 0xFF02 && c.usage() == 0x0002 && c.in_len() == LEN && c.out_len() == LEN);
+        let colls = ctx.find(vid, pid, |c| battery_collection(c, p.cable));
         if colls.is_empty() {
             continue;
         }
@@ -288,6 +315,53 @@ mod tests {
         assert_eq!(parse_reply(CMD_STATUS, &request(CMD_STATUS), parse_status), None);
         let r = reply(&[0x08, 0x04, 0, 0, 0, 0, 90, 0, 0x0F, 0xEC]);
         assert_eq!(parse_reply(CMD_POWER, &r, parse_power), Some((90, false, 4076)));
+    }
+
+    #[test]
+    fn atk_111a_collection() {
+        let product = PRODUCTS.iter().find(|p| (p.vid, p.pid) == ATK_111A).unwrap();
+        assert_eq!(product.name, "ATK 8K mouse");
+        assert_eq!(product.key, "compx:373b:111a");
+        assert!(!product.cable);
+        let c =
+            HidColl { vid: product.vid, pid: product.pid, iface: 1, usage_page: 0xFF02, usage_id: 2, input_len: LEN, output_len: LEN, ..Default::default() };
+        assert!(battery_collection(&c, false));
+        assert!(!battery_collection(&HidColl { feature_len: 8, ..c.clone() }, false));
+        assert!(!battery_collection(&HidColl { usage_page: 0xFF04, ..c.clone() }, false));
+        assert!(!battery_collection(&HidColl { iface: 2, ..c.clone() }, true));
+        assert!(battery_collection(&HidColl { pid: 0x11B6, iface: 2, ..c.clone() }, true));
+        assert!(!battery_collection(&HidColl { output_len: LEN - 1, ..c.clone() }, false));
+        assert!(battery_collection(&HidColl { pid: 0x101B, feature_len: 8, ..c }, false));
+    }
+
+    #[test]
+    fn atk_111a_status_replies() {
+        for (value, expected) in [(0, Some(false)), (1, Some(true)), (2, None)] {
+            let r = reply(&[0x08, CMD_STATUS, 0, 0, 0, 1, value]);
+            assert_eq!(parse_reply(CMD_STATUS, &r, parse_atk_111a_status), expected);
+        }
+        assert_eq!(parse_reply(CMD_STATUS, &request(CMD_STATUS), parse_atk_111a_status), None);
+        assert_eq!(parse_atk_111a_status(&reply(&[0x08, CMD_STATUS, 0, 0, 0, 0, 1])), None);
+    }
+
+    #[test]
+    fn atk_111a_power_replies() {
+        let measured = [0x08, CMD_POWER, 0, 0, 0, 2, 0x1E, 0, 0x0E, 0x78, 0, 0, 0, 0, 0, 0, 0xA3];
+        assert_eq!(parse_reply(CMD_POWER, &measured, parse_atk_111a_power), Some((30, false, 3704)));
+        let charging = reply(&[0x08, CMD_POWER, 0, 0, 0, 2, 0, 1, 0x0E, 0x78]);
+        assert_eq!(parse_reply(CMD_POWER, &charging, parse_atk_111a_power), Some((0, true, 3704)));
+
+        assert_eq!(parse_reply(CMD_POWER, &request(CMD_POWER), parse_atk_111a_power), None);
+        assert_eq!(parse_atk_111a_power(&measured[..16]), None);
+        for (i, value) in [(0, 7), (1, CMD_STATUS), (2, 1), (3, 1), (4, 1), (5, 0), (5, 1), (5, 11), (6, 101), (7, 2)] {
+            let mut invalid = measured;
+            invalid[i] = value;
+            invalid[16] = checksum(&invalid);
+            assert_eq!(parse_atk_111a_power(&invalid), None, "byte {i} set to {value}");
+        }
+        let mut bad_checksum = measured;
+        bad_checksum[16] ^= 1;
+        assert_eq!(parse_atk_111a_power(&bad_checksum), None);
     }
 
     #[test]

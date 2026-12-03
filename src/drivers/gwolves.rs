@@ -14,11 +14,28 @@
 //! CH = charging, LL = level; a status byte other than A1 (A2 for the new one) means the mouse
 //! sleeps. The reply is fetched up to 15 times, 50 ms apart, as the web driver does. Only this read
 //! is sent.
+//!
+//! The WARG 8K uses the web driver's CompX path instead: report 08 on interface 1, FF02:0002,
+//! with 17-byte input/output reports. The receiver PID 3854 is shared, so check for WARG model
+//! ID 12 using the web driver's getEID query before asking for battery. The cable PID is 4219.
+//! Source: mouse.xyz (Config/env-models.json and the CompX getEID/getBatPer queries);
+//! HaloBattery issue #82 also documents the shared receiver. Confirmed on WARG hardware.
+use std::time::{SystemTime, UNIX_EPOCH};
+
 use crate::device::{DeviceKind, DeviceStatus, PollContext};
+use crate::drivers::compx;
 use crate::hid::{HidColl, HidDev};
 use crate::util::sleep_ms;
 
 const VID: u16 = 0x33E4;
+const WARG_RECEIVER: u16 = 0x3854;
+const WARG_CABLE: u16 = 0x4219;
+const WARG_MODEL_ID: u8 = 12;
+const CMD_MODEL: u8 = 0x01;
+const MODEL_QUERY: u8 = 0x08;
+const REPORT_LEN: usize = 17;
+const REPORT_ID: u8 = 0x08;
+const REPLY_MS: u64 = 300;
 
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub enum Proto {
@@ -128,7 +145,72 @@ fn read(c: &HidColl, p: Proto, cable: bool) -> Option<Reading> {
     None
 }
 
+fn model_request() -> [u8; REPORT_LEN] {
+    let mut report = compx::request(CMD_MODEL);
+    report[5] = MODEL_QUERY;
+    let nonce = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().subsec_nanos();
+    report[6..10].copy_from_slice(&nonce.to_le_bytes());
+    report[16] = compx::checksum(&report);
+    report
+}
+
+fn parse_warg_model(r: &[u8]) -> Option<u8> {
+    (r.len() == REPORT_LEN && r[..3] == [REPORT_ID, CMD_MODEL, 0] && r[5] == MODEL_QUERY && r[16] == compx::checksum(r)).then(|| r[11])
+}
+
+fn parse_warg_power(r: &[u8]) -> Option<(i32, bool, i32)> {
+    if r.len() != REPORT_LEN || r[2] != 0 || r == compx::request(compx::CMD_POWER) {
+        return None;
+    }
+    compx::parse_power(r)
+}
+
+fn warg_collection(c: &HidColl) -> bool {
+    c.iface == 1 && c.page() == 0xFF02 && c.usage() == 0x0002 && c.in_len() == 17 && c.out_len() == 17
+}
+
+fn read_warg(c: &HidColl) -> Option<(i32, bool, i32)> {
+    let d = HidDev::open(c)?;
+    if !d.supports_io_report(REPORT_ID) {
+        return None;
+    }
+    if c.pid == WARG_RECEIVER && d.ask(&model_request(), REPLY_MS, parse_warg_model) != Some(WARG_MODEL_ID) {
+        return None;
+    }
+    d.ask(&compx::request(compx::CMD_POWER), REPLY_MS, parse_warg_power)
+}
+
+fn poll_warg(ctx: &mut PollContext) {
+    // Use one key for both connections. Prefer the cable only when it returns a usable level.
+    for (pid, via) in [(WARG_CABLE, "USB cable"), (WARG_RECEIVER, "2.4 GHz receiver")] {
+        if ctx.is_claimed(VID, pid) {
+            continue;
+        }
+        let Some((percent, charging, millivolts)) = ctx.find(VID, pid, warg_collection).iter().find_map(read_warg) else {
+            continue;
+        };
+        ctx.add(
+            DeviceStatus {
+                key: "gwolves:warg".into(),
+                name: "G-Wolves WARG 8K".into(),
+                kind: DeviceKind::Mouse,
+                via: via.into(),
+                hw: Some((VID, pid)),
+                percent,
+                charging,
+                millivolts,
+                grace_sec: 300,
+                ..Default::default()
+            },
+            VID,
+            pid,
+        );
+        break;
+    }
+}
+
 pub fn poll(ctx: &mut PollContext) {
+    poll_warg(ctx);
     for (pid, name, receiver, p, cable) in MODELS {
         if ctx.is_claimed(VID, pid) {
             continue;
@@ -183,5 +265,34 @@ mod tests {
             let rx = MODELS.iter().find(|m| m.0 == receiver).unwrap_or_else(|| panic!("{pid:04X}"));
             assert!(rx.1 == name && rx.3 == p && !rx.4, "{pid:04X}");
         }
+    }
+
+    #[test]
+    fn warg_receiver_identity() {
+        // Preserve the model ID from the 33E4:3854 reply and zero the unused payload bytes.
+        let reply = [0x08, 0x01, 0, 0, 0, 0x08, 0, 0, 0, 0, 0, 0x0C, 0, 0, 0, 0, 0x38];
+        assert_eq!(parse_warg_model(&reply), Some(12));
+        let mut other_model = reply;
+        other_model[11] = 2;
+        other_model[16] = compx::checksum(&other_model);
+        assert_eq!(parse_warg_model(&other_model), Some(2));
+        assert_eq!(parse_warg_model(&reply[..16]), None);
+        let mut bad_checksum = reply;
+        bad_checksum[16] ^= 1;
+        assert_eq!(parse_warg_model(&bad_checksum), None);
+    }
+
+    #[test]
+    fn warg_power_replies() {
+        let wireless = [0x08, 0x04, 0, 0, 0, 0x02, 0x32, 0, 0x0F, 0x1C, 0, 0, 0, 0, 0, 0, 0xEA];
+        let cable = [0x08, 0x04, 0, 0, 0, 0x02, 0x41, 1, 0x0F, 0x69, 0, 0, 0, 0, 0, 0, 0x8D];
+        let request = compx::request(compx::CMD_POWER);
+        assert_eq!(parse_warg_power(&wireless), Some((50, false, 3868)));
+        assert_eq!(parse_warg_power(&cable), Some((65, true, 3945)));
+        assert_eq!(parse_warg_power(&request), None);
+        let mut error = wireless;
+        error[2] = 1;
+        error[16] = compx::checksum(&error);
+        assert_eq!(parse_warg_power(&error), None);
     }
 }

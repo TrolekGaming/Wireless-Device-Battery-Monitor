@@ -25,6 +25,10 @@
 //! mchose.cpp: A5 V2 Ultra 3837:100C verified there, K7 Ultra 3837:1001, A7 V2 Ultra+ 3837:100B,
 //! 100A, 1012). Only those product ids are asked: other 3837 products (G3 V2, keyboards, headsets)
 //! speak other protocols. Their vid field is 41E4 (100C) or 3837 (1001).
+//!
+//! The A5 V2 Ultra's cable 41E4:1101 and its other 4K receiver 41E4:1102 take the same exchange
+//! (BrimDeck, Apache-2.0, after MCHOSE-Tray-Indicator, MIT, measured on the cable; vigil-watt, MIT;
+//! requested in issue #1038).
 use std::collections::HashMap;
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
@@ -37,6 +41,8 @@ const VID: u16 = 0x5253;
 const VID_REALTEK: u16 = 0x3837;
 const REALTEK_PIDS: [u16; 5] = [0x100C, 0x100B, 0x100A, 0x1001, 0x1012];
 const REALTEK_FIELDS: [u16; 2] = [0x41E4, VID_REALTEK];
+/// The A5 V2 Ultra under MCHOSE's other vendor id: its cable and its second receiver.
+const A5_V2_ULTRA: [(u16, u16); 2] = [(0x41E4, 0x1101), (0x41E4, 0x1102)];
 /// A 5253 receiver may name either of MCHOSE's vendor ids (myfinder-device-battery,
 /// engine/providers/mchose.py, MCHOSE_VIDS).
 const MCHOSE_FIELDS: [u16; 2] = [VID, VID_REALTEK];
@@ -165,8 +171,9 @@ pub fn poll(ctx: &mut PollContext) {
     let mut products: Vec<(u16, u16)> = ctx.products(VID);
     products.extend(REALTEK_PIDS.iter().map(|&p| (VID_REALTEK, p)).filter(|&(v, p)| !ctx.is_claimed(v, p)));
     products.extend((!ctx.is_claimed(A5_ULTRA.0, A5_ULTRA.1)).then_some(A5_ULTRA));
+    products.extend(A5_V2_ULTRA.into_iter().filter(|&(v, p)| !ctx.is_claimed(v, p)));
     for (vid, pid) in products {
-        let fields: &[u16] = if vid == VID_REALTEK { &REALTEK_FIELDS } else { &MCHOSE_FIELDS };
+        let fields: &[u16] = if vid == VID_REALTEK || A5_V2_ULTRA.contains(&(vid, pid)) { &REALTEK_FIELDS } else { &MCHOSE_FIELDS };
         let colls = ctx.find(vid, pid, |c| c.page() == 0xFF01 && c.usage() == 0x0001 && c.feat_len() >= 65);
         if colls.is_empty() || (vid, pid) == A5_ULTRA && !known_on_shared_id(&product(&colls[0])) {
             continue;

@@ -331,9 +331,9 @@ pub fn last_item_end(items: &[(i32, i32)], bar_left: i32, limit: i32, exclude: &
 }
 
 /// Whether the span `x0..x1` (screen x) of the taskbar `bar` is free of its items (task buttons,
-/// Start, search, widgets...): Some(false) when the widget would cover one of them. None until the
-/// first answer. Checked again after `max_age`, and after `left_refresh_soon` (a window opened or
-/// closed). Horizontal taskbars only.
+/// Start, search, widgets...): Some(false) when the widget would cover one of them. None while
+/// waiting for the first answer or for a fresh check of an overlap. Checked again after `max_age`,
+/// and after `left_refresh_soon` (a window opened or closed). Horizontal taskbars only.
 ///
 /// `shown`: the widget is on this taskbar now. It is then hidden only on a fresh answer: an
 /// older one is checked again first (the widget got wider, or an item was there only for a
@@ -345,37 +345,32 @@ pub fn room(bar: HWND, bar_rect: RECT, x0: i32, x1: i32, notify: HWND, msg: u32,
         return Some(true);
     }
     let blockers: Vec<_> = v.iter().filter(|&&(l, r)| l < x1 && r > x0).collect();
-    if shown {
-        let key = bar.0 as isize;
-        let generation = LEFT_GEN.load(Ordering::SeqCst);
-        let checked = LEFT.lock().unwrap_or_else(|e| e.into_inner()).as_ref().and_then(|m| m.get(&key)).map(|e| (e.at.elapsed(), e.generation));
-        if let Some((age, g)) = checked
-            && (age > ROOM_CONFIRM || g != generation)
-        {
-            if g == generation {
+    let key = bar.0 as isize;
+    let generation = LEFT_GEN.load(Ordering::SeqCst);
+    let checked = LEFT.lock().unwrap_or_else(|e| e.into_inner()).as_ref().and_then(|m| m.get(&key)).map(|e| (e.at.elapsed(), e.generation == generation));
+    if let Some((age, current)) = checked {
+        if overlap_needs_confirmation(shown, age, current) {
+            if current {
                 crate::util::debug_log(|| format!("room {x0}..{x1}: covers {blockers:?} ({}s old), checking again", age.as_secs()));
                 left_refresh_soon();
                 let _ = items(bar, bar_rect, notify, msg, max_age);
             }
-            return Some(true);
+            // A recheck cannot clear a known overlap, or each refresh would restart the grace period.
+            return None;
         }
-    }
-    crate::util::debug_log(|| format!("room {x0}..{x1}: no room (shown={shown}), covers {blockers:?}"));
-    if !shown {
         // Hidden for lack of room: checked again every few seconds (not only after `max_age`), so
         // something that covered the place only for a moment doesn't hide the widget for a minute.
-        let key = bar.0 as isize;
-        let generation = LEFT_GEN.load(Ordering::SeqCst);
-        let checked = LEFT.lock().unwrap_or_else(|e| e.into_inner()).as_ref().and_then(|m| m.get(&key)).map(|e| (e.at.elapsed(), e.generation));
-        if let Some((age, g)) = checked
-            && age > ROOM_HIDDEN_RECHECK
-            && g == generation
-        {
+        if !shown && current && age > ROOM_HIDDEN_RECHECK {
             left_refresh_soon();
             let _ = items(bar, bar_rect, notify, msg, max_age);
         }
     }
+    crate::util::debug_log(|| format!("room {x0}..{x1}: no room (shown={shown}), covers {blockers:?}"));
     Some(false)
+}
+
+fn overlap_needs_confirmation(shown: bool, age: Duration, current: bool) -> bool {
+    shown && (age > ROOM_CONFIRM || !current)
 }
 
 /// How often a widget hidden for lack of room checks again whether it fits (see `room`).
@@ -629,6 +624,14 @@ mod tests {
         assert!(has_room(&items, 1500, 1600));
         assert!(!has_room(&items, 760, 860));
         assert!(has_room(&items, 788, 900));
+    }
+
+    #[test]
+    fn only_a_shown_widget_waits_for_confirmation_of_a_stale_overlap() {
+        assert!(!overlap_needs_confirmation(true, ROOM_CONFIRM, true));
+        assert!(overlap_needs_confirmation(true, ROOM_CONFIRM + Duration::from_millis(1), true));
+        assert!(overlap_needs_confirmation(true, Duration::ZERO, false));
+        assert!(!overlap_needs_confirmation(false, ROOM_HIDDEN_RECHECK, false));
     }
 
     #[test]

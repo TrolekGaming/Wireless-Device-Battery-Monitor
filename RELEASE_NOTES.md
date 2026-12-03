@@ -1,4 +1,4 @@
-# BatteryHub v2.3.1 (Rust)
+# BatteryHub v2.4 (Rust)
 
 An ultra-lightweight Rust implementation of BatteryHub for Windows, a recode of [krisgfx9/Wireless-Device-Battery-Monitor](https://github.com/krisgfx9/Wireless-Device-Battery-Monitor). All credit for the original idea, look and device protocols goes to the original project.
 
@@ -6,10 +6,37 @@ An ultra-lightweight Rust implementation of BatteryHub for Windows, a recode of 
 
 | File | |
 |---|---|
-| `BatteryHub-Taskbar-Setup-v2.3.1.exe` | Setup: Install / Update / Uninstall |
+| `BatteryHub-Taskbar-Setup-v2.4.exe` | Setup: Install / Update / Uninstall |
 | `SHA256SUMS.txt` | Checksum |
 
 Already installed? Use *Check for updates...* in the right-click menu (v1.1 and later), or run the new setup and click **Update**. Your settings and autostart choice are kept.
+
+## New in v2.4
+
+### Added
+
+- **CPU temperature on desktop PCs** (AMD Zen and Intel). Switching it on asks once for administrator rights: BatteryHub installs the signed [PawnIO](https://pawnio.eu) driver (with winget, unless you have it) and a small helper that only reads the temperature and runs only while it is shown. *Remove the CPU temperature driver...* in the menu or uninstalling removes both, PawnIO only if BatteryHub installed it. Core Temp, HWiNFO and MSI Afterburner work as sources without that (#1002).
+- **Temperatures:** the CPU and GPU icons differ, and *Widget* → *Temperature* sets whether the reading shows beside the ring and from which temperature it turns red (60 to 90 °C, or never).
+- **Network speed** in the widget (off by default: *Widget* → *Show network speed*) (#1006).
+- **Captions for devices of the same kind**, so two mice can be told apart (#1026).
+- **Low-battery sound** at 20% and 10%, also with your own WAV, by [huantuoshen-prog](https://github.com/huantuoshen-prog) (#1013).
+- **Battery bar, percentage switch and percentage text size**, by [huantuoshen-prog](https://github.com/huantuoshen-prog) (#1012). The current looks stay as they were.
+- **Pause battery reads while a game is full screen** (off by default: *Settings*), for games that stutter on a read (#1036).
+- **More devices**, most of them not tried on hardware here. The full list with ids is in the README.
+  - **Mice:** ATK 8K receiver `373B:111A` ([dll-ops](https://github.com/dll-ops), #1041), the wired ATK A9 Ultimate paired with its wireless entry ([huantuoshen-prog](https://github.com/huantuoshen-prog), #1011), MCHOSE A5 V2 Ultra on its cable and second receiver (#1038), MCHOSE G3 Ultra Dual 8K (#985), Edifier HECATE G3M Pro (#508), Rapoo VT3S V2 ([MengQingSSSS](https://github.com/MengQingSSSS), #1037) and VT9 V2, A4Tech Bloody, AULA V9Pro+ / X9 receiver, VAXEE 8K receiver, Pulsar Link 8K Dongle, Rapoo's keyboard + mouse combo receiver `24AE:1235` (#1048), PWNage Symm 3 `3662:2012`.
+  - **Keyboards:** CHERRY MX 8.3 on its USB cable ([yanghuiloong](https://github.com/yanghuiloong), #1050), iKBC W200 / W210 ([yoru727](https://github.com/yoru727), #1019), Rapoo V700DIY-75 ([DCS-Vincent](https://github.com/DCS-Vincent), #1016).
+  - **Headsets:** ASUS ROG Strix Go 2.4 ([Rui0828](https://github.com/Rui0828), #1030), Corsair Virtuoso RGB Wireless ([enzorossi11](https://github.com/enzorossi11), #994), HyperX Cloud III S Wireless and Cloud Flight 2 on a shared Instant Pair receiver (#1036), XIBERIA K03S `36F9:C001`.
+  - **Controllers:** BEITONG KP40 and KP70B, GameSir Cyclone 2 on its cable or dock.
+
+### Fixed
+
+- **Logitech G435** reconnects, and a clear rise of its voltage shows as charging, by [MatiasOrlandini](https://github.com/MatiasOrlandini) (#997).
+- **Logitech over Bluetooth** is no longer listed twice, or greyed out, when it misses a read (#1047).
+- **Less memory and CPU:** the GPU temperature comes from Windows instead of NVIDIA's `nvml.dll`, which took about 20 MB at every reading, and the widget no longer hands memory back a hundred times a second.
+- **Ring style:** every earbuds layout looks as named, and temperature rings no longer overlap their labels.
+- Levels a little above 100 (fresh batteries) show as full ([yoru727](https://github.com/yoru727)).
+- MAONO microphones switched off show as disconnected.
+- The network sensor's name is translated, and uninstalling no longer leaves a console window running `ping`.
 
 ## New in v2.3.1
 

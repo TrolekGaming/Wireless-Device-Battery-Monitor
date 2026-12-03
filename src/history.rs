@@ -407,10 +407,10 @@ impl HistoryWriter {
         if self.pending.is_some() || !history.is_dirty() {
             return false;
         }
-        let data = history.encode();
+        let snapshot = history.clone();
         let (sender, ready) = std::sync::mpsc::channel();
         let thread = std::thread::spawn(move || {
-            let result = write(data);
+            let result = write(snapshot.encode());
             let _ = sender.send(());
             notify();
             result

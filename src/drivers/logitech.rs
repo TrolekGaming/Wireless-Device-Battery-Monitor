@@ -26,7 +26,8 @@
 //!     [sub][serial x4][..]. The serial is the device's unit id (0x0003), so a device keeps the
 //!     key `logi:unit:<serial>` while it sleeps or when reading its unit id fails (issue #586;
 //!     checked on a G515 LS TKL and a G309 on C547 receivers). Bolt keeps it in 0x50 + n.
-use crate::device::{DeviceKind, DeviceStatus, PollContext};
+use crate::device::{DeviceKind, DeviceStatus, DpiState, PollContext};
+use crate::drivers::sdi::container_of_interface;
 use crate::hid::{self, HidColl, HidDev};
 use crate::util::{Deadline, guess_kind, hex4, interpolate};
 use std::collections::HashMap;
@@ -476,6 +477,157 @@ fn remembered_unit(id: &UnitSlot) -> Option<String> {
     UNIT_IDS.lock().ok()?.as_ref()?.get(id).cloned()
 }
 
+/// Key and name of the devices read over their own Bluetooth link, by Windows container id.
+static BT_ALIASES: std::sync::Mutex<Option<HashMap<String, (String, String)>>> = std::sync::Mutex::new(None);
+
+/// A Bluetooth Logitech device that misses a read is still the same device: Windows' own level is
+/// then shown under its key, not as a second entry (#1047).
+/// shortcut: known only after the first answered read since the app started.
+pub(crate) fn bluetooth_alias(container: &str) -> Option<(String, String)> {
+    BT_ALIASES.lock().ok()?.as_ref()?.get(container).cloned()
+}
+
+fn remember_bluetooth(container: String, key: &str, name: &str) {
+    if let Ok(mut m) = BT_ALIASES.lock() {
+        m.get_or_insert_with(HashMap::new).insert(container, (key.to_string(), name.to_string()));
+    }
+}
+
+// Mouse DPI, as Solaar reads and writes it (settings_templates.py, AdjustableDpi and
+// ExtendedAdjustableDpi): feature 0x2201 ADJUSTABLE_DPI (fn 1 = list, fn 2 = read, fn 3 = write) or
+// 0x2202 EXTENDED_ADJUSTABLE_DPI (fn 1 = capabilities, fn 2 = list, fn 5 = read, fn 6 = write).
+
+/// Values offered as chips, as far as the mouse supports them (the one in use is always shown).
+const DPI_PRESETS: [u16; 4] = [400, 800, 1600, 3200];
+
+#[derive(Clone)]
+struct DpiTarget {
+    short: Option<HidColl>,
+    long: Option<HidColl>,
+    idx: u8,
+    feature: u8,
+    extended: bool,
+    list: Vec<u16>,
+}
+
+/// Mice whose DPI was read, by device key.
+static DPI_MICE: std::sync::Mutex<Option<HashMap<String, DpiTarget>>> = std::sync::Mutex::new(None);
+
+/// A DPI list: big-endian values, 0 ends it; a value with the top bits 111 is a step from the value
+/// before it up to the value after it.
+fn parse_dpi_list(bytes: &[u8]) -> Vec<u16> {
+    let words: Vec<u16> = bytes.chunks_exact(2).map(|c| u16::from_be_bytes([c[0], c[1]])).take_while(|&v| v != 0).collect();
+    let mut list: Vec<u16> = Vec::new();
+    let mut i = 0;
+    while i < words.len() {
+        let v = words[i];
+        if v >> 13 != 0b111 {
+            list.push(v);
+            i += 1;
+            continue;
+        }
+        let step = u32::from(v & 0x1FFF);
+        let (Some(&from), Some(&to)) = (list.last(), words.get(i + 1)) else { return Vec::new() };
+        if step == 0 || to <= from {
+            return Vec::new();
+        }
+        let mut x = u32::from(from) + step;
+        while x <= u32::from(to) {
+            list.push(x as u16);
+            x += step;
+        }
+        i += 2;
+    }
+    list
+}
+
+/// A read reply -> DPI: [sensor][current x2][default x2]; current 0 means the default is in use.
+fn parse_dpi_value(p: &[u8]) -> Option<u16> {
+    if p.len() < 5 {
+        return None;
+    }
+    let v = match u16::from_be_bytes([p[1], p[2]]) {
+        0 => u16::from_be_bytes([p[3], p[4]]),
+        v => v,
+    };
+    (v != 0).then_some(v)
+}
+
+fn dpi_chips(list: &[u16], current: u16) -> DpiState {
+    let mut values: Vec<u16> = DPI_PRESETS.into_iter().filter(|v| list.contains(v)).collect();
+    if !values.contains(&current) {
+        values.push(current);
+        values.sort_unstable();
+    }
+    let active = values.iter().position(|&v| v == current).unwrap_or(0);
+    DpiState { active, stages: values.into_iter().map(|v| (0, v)).collect() }
+}
+
+fn dpi_list(h: &Hidpp, idx: u8, feature: u8, extended: bool) -> Vec<u16> {
+    let (func, skip) = if extended { (2, 3) } else { (1, 1) };
+    let mut bytes = Vec::new();
+    for page in 0..16u8 {
+        let Some(p) = h.call(idx, feature, func, &[0, 0, page]) else { return Vec::new() };
+        bytes.extend_from_slice(p.get(skip..).unwrap_or(&[]));
+        if bytes.ends_with(&[0, 0]) {
+            break;
+        }
+    }
+    parse_dpi_list(&bytes)
+}
+
+fn dpi_current(h: &Hidpp, t: &DpiTarget) -> Option<u16> {
+    parse_dpi_value(&h.call(t.idx, t.feature, if t.extended { 5 } else { 2 }, &[0])?)
+}
+
+/// The mouse's DPI chips; the feature and the list of values are asked once per run.
+fn read_dpi(h: &Hidpp, idx: u8, short: Option<&HidColl>, long: Option<&HidColl>, key: &str) -> Option<DpiState> {
+    let known = DPI_MICE.lock().ok()?.as_ref().and_then(|m| m.get(key).cloned());
+    let t = match known.filter(|t| t.idx == idx) {
+        Some(t) => DpiTarget { short: short.cloned(), long: long.cloned(), ..t },
+        None => {
+            let (feature, extended) = match h.feature_index(idx, 0x2201) {
+                0 => (h.feature_index(idx, 0x2202), true),
+                f => (f, false),
+            };
+            if feature == 0 {
+                return None;
+            }
+            let list = dpi_list(h, idx, feature, extended);
+            if list.is_empty() {
+                return None;
+            }
+            DpiTarget { short: short.cloned(), long: long.cloned(), idx, feature, extended, list }
+        }
+    };
+    let current = dpi_current(h, &t)?;
+    let chips = dpi_chips(&t.list, current);
+    DPI_MICE.lock().ok()?.get_or_insert_with(HashMap::new).insert(key.to_string(), t);
+    Some(chips)
+}
+
+/// Sets the DPI of a mouse read before, to the supported value nearest `value`. None unless the
+/// mouse then reports it (a mouse running its on-board profile may refuse).
+pub fn set_dpi(key: &str, value: u16) -> Option<DpiState> {
+    let t = DPI_MICE.lock().ok()?.as_ref()?.get(key)?.clone();
+    let value = *t.list.iter().min_by_key(|v| v.abs_diff(value))?;
+    let h = Hidpp::open(t.short.as_ref(), t.long.as_ref())?;
+    let [hi, lo] = value.to_be_bytes();
+    if t.extended {
+        // The write carries X, Y and the lift-off distance: Y follows X where the mouse has one,
+        // the lift-off distance stays as it is.
+        let caps = h.call(t.idx, t.feature, 1, &[0])?;
+        let now = h.call(t.idx, t.feature, 5, &[0])?;
+        let has = |bit: u8| caps.get(2).is_some_and(|c| c & bit != 0);
+        let (yh, yl) = if has(1) { (hi, lo) } else { (0, 0) };
+        let lod = if has(2) { *now.get(9)? } else { 0 };
+        h.call(t.idx, t.feature, 6, &[0, hi, lo, yh, yl, lod])?;
+    } else {
+        h.call(t.idx, t.feature, 3, &[0, hi, lo])?;
+    }
+    (dpi_current(&h, &t)? == value).then(|| dpi_chips(&t.list, value))
+}
+
 /// Last level read off the charger, per device, for those whose level comes from the voltage.
 static OFF_CHARGER: std::sync::Mutex<Option<HashMap<String, (i32, Option<u64>)>>> = std::sync::Mutex::new(None);
 
@@ -610,8 +762,14 @@ fn poll_device(ctx: &mut PollContext, pid: u16, shorts: &[HidColl], longs: &[Hid
             if s.kind == DeviceKind::Other {
                 s.kind = guess_kind(&s.name);
             }
+            if s.kind == DeviceKind::Mouse && crate::drivers::razer::dpi_shown() {
+                s.dpi = read_dpi(&h, idx, shorts.first(), longs.first(), &s.key);
+            }
             s.vid = 0x046D;
             s.hw = Some((0x046D, pid));
+            if bluetooth && let Some(container) = container_of_interface(&main.path) {
+                remember_bluetooth(container, &s.key, &s.name);
+            }
             ctx.out.push(s);
             any = true;
         } else if slot.is_some() {
@@ -670,6 +828,17 @@ pub fn poll(ctx: &mut PollContext) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn dpi_list_and_value() {
+        // 200..=800 in steps of 200 (E0C8), then a single value.
+        assert_eq!(parse_dpi_list(&[0, 200, 0xE0, 200, 0x03, 0x20, 0x06, 0x40, 0, 0]), vec![200, 400, 600, 800, 1600]);
+        assert_eq!(parse_dpi_list(&[0xE0, 50, 0x03, 0x20]), Vec::<u16>::new()); // a step with nothing before it
+        assert_eq!(parse_dpi_value(&[0, 0x03, 0x20, 0x04, 0x00]), Some(800));
+        assert_eq!(parse_dpi_value(&[0, 0, 0, 0x04, 0x00]), Some(1024));
+        let chips = dpi_chips(&[400, 800, 1200, 1600], 1200);
+        assert_eq!((chips.active, chips.stages.iter().map(|s| s.1).collect::<Vec<_>>()), (2, vec![400, 800, 1200, 1600]));
+    }
 
     #[test]
     fn software_ids_take_turns() {

@@ -9,14 +9,14 @@ if (-not $env:CARGO_TARGET_DIR -and $PSScriptRoot.Length -gt 100) {
     $env:CARGO_TARGET_DIR = Join-Path $env:TEMP 'batteryhub-target'
 }
 
-cargo build --release --bins
+cargo build --release --locked --bins
 if ($LASTEXITCODE) { throw 'cargo build failed' }
 
 $target = (cargo metadata --format-version 1 --no-deps | ConvertFrom-Json).target_directory
 $release = Join-Path $target 'release'
 
 $env:BH_PAYLOAD_DIR = $release
-cargo build --release --manifest-path installer\Cargo.toml
+cargo build --release --locked --manifest-path installer\Cargo.toml
 if ($LASTEXITCODE) { throw 'setup build failed' }
 
 # The setup is its own cargo project, so it may build into a different target directory.

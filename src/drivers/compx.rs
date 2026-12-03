@@ -47,7 +47,7 @@ const fn p(vid: u16, pid: u16, name: &'static str, group: &'static str, cable: b
     Product { vid, pid, name, group, cable }
 }
 
-const PRODUCTS: [Product; 87] = [
+const PRODUCTS: [Product; 92] = [
     p(0x3554, 0xF5BC, "Dark Project ME5 Pro", "darkproject-me5", false),
     // Redragon M916 family (K1NG), also Machenike's L7 Air 4K: receiver and cable, the same 08 04
     // read tested on an M916-ULT by MouseBatteryIndicator
@@ -148,6 +148,7 @@ const PRODUCTS: [Product; 87] = [
     // Not confirmed on these ids either: reported with the CompX receivers' collections.
     p(0x379A, 0x0CF0, "HATOR Quasar 3WL", "quasar3wl", false),
     p(0x260D, 0x1156, "DAREU CM610 MAX", "cm610max", false), // #926
+    p(0x260D, 0x1115, "DAREU A950 PRO", "a950pro", false), // #1027, both queries sent by its owner
     p(0x260D, 0x1261, "DAREU AE6 V2", "ae6v2", false), // #927
     // MpandaMouse 4K (#856): read by the original C++ BatteryHub, as its reporter confirms there.
     p(0x3554, 0xF5AC, "MpandaMouse 4K", "f5ac", false),
@@ -185,6 +186,13 @@ const PRODUCTS: [Product; 87] = [
     p(0x391D, 0x1A30, "VGN Dragonfly F2 Turbo", "vgn-1a30", false),
     p(0x391D, 0x1A31, "VGN Dragonfly F2 Turbo+", "vgn-1a31", false),
     p(0x391D, 0x1A32, "VGN Dragonfly F1 V2 SE+", "vgn-1a32", false),
+    // Not confirmed on this id: the PWNage receiver reports the CompX receivers' collections
+    // (FF02:0002 17/17 plus FF03..FF05), from the device request of its owner.
+    p(0x3662, 0x2012, "PWNage Symm 3", "pwnage-symm3", false),
+    // Not confirmed on these ids either: their owners' reports show the same collections.
+    p(0x3710, 0x5504, "Pulsar wireless mouse", "pulsar-5504", false),
+    p(0x3738, 0x00B0, "ENDORFY LIV Wireless", "liv", false),
+    p(0x379A, 0x3308, "HATOR Quasar 3UL", "quasar3ul", false),
 ];
 
 pub fn checksum(b: &[u8]) -> u8 {

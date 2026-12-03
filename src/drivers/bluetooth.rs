@@ -319,6 +319,12 @@ pub fn poll(ctx: &mut PollContext) {
         if s.name.is_empty() {
             s.name = "Bluetooth device".into();
         }
+        if let Some((key, name)) = super::logitech::bluetooth_alias(cid) {
+            if found.is_none() {
+                continue; // the last level stays shown
+            }
+            (s.key, s.name) = (key, name);
+        }
         if is_duplicate(&s, &ctx.out) {
             continue;
         }

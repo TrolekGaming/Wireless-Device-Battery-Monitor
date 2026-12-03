@@ -47,6 +47,7 @@ const WM_UPDATE_DOWNLOADED: u32 = WM_APP + 6;
 /// The automatic check's own process ended: its exit code (see update_check_code).
 const WM_AUTO_CHECKED: u32 = WM_APP + 11;
 const WM_CPU_SET_UP: u32 = WM_APP + 12;
+const WM_CPU_REMOVED: u32 = WM_APP + 13;
 const WM_SHOW_UPDATED: u32 = WM_APP + 7;
 /// tray_probe found where a secondary taskbar's notification area begins.
 const WM_TRAY_PROBED: u32 = WM_APP + 8;
@@ -102,9 +103,12 @@ const TIMER_RING_CHARGE: usize = 29;
 const TIMER_VIBRATION: usize = 30;
 /// The hover card's relative measurement time is about to change.
 const TIMER_CARD_AGE: usize = 32;
-/// Private memory the widget may keep resident; more is handed back to Windows at once.
-const KEEP_RESIDENT: usize = 700 * 1024;
-const MEMORY_LOOK: std::time::Duration = std::time::Duration::from_millis(10);
+/// Private memory the widget may keep resident; more is handed back to Windows at the next look.
+const KEEP_RESIDENT: usize = 1536 * 1024;
+/// Not more often: memory handed back and used again at once costs page faults and CPU spikes
+/// (every 10 ms about 12,000 faults a second). With this and `KEEP_RESIDENT` the figure stays
+/// around 1 MB, with short peaks near 3 MB.
+const MEMORY_LOOK: std::time::Duration = std::time::Duration::from_millis(250);
 const CHARGE_FRAME_MS: u32 = 40;
 /// Length of the show / hide animation of the connection badges.
 const BADGE_MS: f32 = 220.0;
@@ -380,6 +384,10 @@ const TEXT_SIZES: [(u32, &str); 5] = [
 const TEXT_SIZE_DEFAULT: u32 = 13;
 const ID_TEXT_SIZE_FIRST: usize = 230;
 const ID_TEXT_BOLD: usize = 236;
+const ID_PAUSE_IN_GAMES: usize = 250;
+const ID_CPU_REMOVE: usize = 251;
+/// "Mouse DPI on the hover card".
+const ID_MOUSE_DPI: usize = 252;
 
 /// Widget positions (registry WidgetLeft): next to the clock, at the left end, right after the
 /// taskbar icons, right before them (centred icons), or where it was put with the mouse.
@@ -663,6 +671,7 @@ struct App {
     history_writer: batteryhub::history::HistoryWriter,
     /// Last time the history was written.
     history_saved: Option<Instant>,
+    history_pruned: Option<Instant>,
     tip_for: Option<usize>,
     tracking: bool,
     taskbar_created: u32,
@@ -684,6 +693,8 @@ struct App {
     bt_sig: u64,
     /// A device change arrived while a read was running: read again as soon as it finishes.
     pending_change: bool,
+    /// A read was left out while a game was full screen: read once when it no longer is.
+    poll_skipped: bool,
     /// Receivers / cables (vid, pid) whose device reported "off" in the last read.
     offline_hw: HashSet<(u16, u16)>,
     /// Light taskbar theme and the optional extra gap (TaskbarOffset), read once and again only
@@ -3150,27 +3161,32 @@ impl App {
         if self.use_tray_space && strip == self.strip { 4.0 } else { 8.0 }
     }
 
-    /// Whether the widget in `strip` fits at client `left`, `top` of `bar`, `w` wide.
+    /// Whether the widget fits at client `left`, `top` of `bar`, or is waiting for a room check.
     #[allow(clippy::too_many_arguments)]
-    fn fits_at(&self, bar: HWND, br: RECT, left: i32, top: i32, w: i32, right: i32, lay: &Layout, shown: bool) -> bool {
+    fn fits_at(&self, bar: HWND, br: RECT, left: i32, top: i32, w: i32, right: i32, lay: &Layout, shown: bool) -> Option<bool> {
         let mut x0 = POINT { x: left, y: top };
         unsafe {
             let _ = ClientToScreen(bar, &mut x0);
         }
         // Put there with the mouse: stays there.
+        if lay.side == SIDE_FREE {
+            return Some(true);
+        }
+        if x0.x + w > right {
+            return Some(false);
+        }
         let age = if lay.side != SIDE_RIGHT { ROOM_LEFT_AGE } else { ROOM_AGE };
-        lay.side == SIDE_FREE
-            || batteryhub::tray_probe::room(bar, br, x0.x, x0.x + w, self.main, WM_TRAY_PROBED, age, shown).is_none_or(|r| r) && x0.x + w <= right
+        batteryhub::tray_probe::room(bar, br, x0.x, x0.x + w, self.main, WM_TRAY_PROBED, age, shown)
     }
 
     /// Whether the widget in `strip` has room (see `fits_at`). One without room in the user's
     /// style is first drawn as rings; only when those don't fit either is there no room.
     #[allow(clippy::too_many_arguments)]
-    fn room_or_squeeze(&self, strip: HWND, bar: HWND, br: RECT, left: i32, top: i32, w: i32, right: i32, s: f32, lay: &Layout) -> bool {
+    fn room_or_squeeze(&self, strip: HWND, bar: HWND, br: RECT, left: i32, top: i32, w: i32, right: i32, s: f32, lay: &Layout) -> Option<bool> {
         let key = strip.0 as isize;
         let squeezed = self.squeezed.borrow().contains_key(&key);
         let shown = unsafe { IsWindowVisible(strip).as_bool() };
-        let fits = self.fits_at(bar, br, left, top, w, right, lay, shown);
+        let fits = self.fits_at(bar, br, left, top, w, right, lay, shown)?;
         let lk = self.look_for_bar(bar);
         let (now, room) = squeeze_step(!(lk.ring && !lk.ring_percent && !lk.show_bar), squeezed, fits, || {
             // Should "fits as rings" and "fits as chosen" ever disagree, it changes at most once in
@@ -3180,7 +3196,7 @@ impl App {
             }
             let Some(&full) = self.full_w.get(&key) else { return false };
             // `shown` false: only a real answer lets it grow again.
-            self.spot_left(strip, bar, br, right, full, s, lay).is_some_and(|l| self.fits_at(bar, br, l, top, full, right, lay, false))
+            self.spot_left(strip, bar, br, right, full, s, lay).and_then(|l| self.fits_at(bar, br, l, top, full, right, lay, false)) == Some(true)
         });
         if now != squeezed {
             dbg_log(&format!("widget {key:X}: drawn as rings for lack of room: {now}"));
@@ -3194,7 +3210,7 @@ impl App {
                 let _ = PostMessageW(Some(self.main), WM_RESQUEEZE, WPARAM(0), LPARAM(0));
             }
         }
-        room
+        Some(room)
     }
 
     /// Horizontal taskbar: the devices side by side, `bar_h` high.
@@ -4103,15 +4119,6 @@ impl App {
         }
         if !self.fallback {
             self.paint();
-            // While copies on other monitors still wait for their place, place() shows it with them.
-            if !self.primary_hidden
-                && self.mirrors_ready
-                && !(self.strip_popup && unsafe { fullscreen_over(self.taskbar) || !IsWindowVisible(self.taskbar).as_bool() })
-            {
-                unsafe {
-                    let _ = ShowWindow(self.strip, SW_SHOWNOACTIVATE);
-                }
-            }
         }
         true
     }
@@ -4527,6 +4534,9 @@ impl App {
             }
             return pending;
         }
+        if pending {
+            return true;
+        }
         if self.leaving(strip) && unsafe { IsWindowVisible(strip).as_bool() } {
             // Room again while it was popping out: it turns around.
             self.start_pop(strip, false);
@@ -4632,7 +4642,7 @@ impl App {
     /// Places a copy just left of the secondary taskbar's clock (Windows 10 / ExplorerPatcher
     /// layout), or, when there is no clock window (Windows 11 draws it itself), just left of the
     /// first notification-area item that UI Automation reports (see tray_probe).
-    /// Returns true while the copy is hidden because its place is not known yet.
+    /// Returns true while waiting for a check of the copy's place or available room.
     fn place_mirror(&self, bar: HWND, strip: HWND) -> bool {
         let sensor = self.is_sensor(strip);
         // The sensors' widget says nothing about the devices' room.
@@ -4761,7 +4771,9 @@ impl App {
                 }
             }
             // Not enough room beside this taskbar's task buttons: rings, else hidden (see tick).
-            let room = self.room_or_squeeze(strip, bar, br, left, top, size.cx, right, s, &lay);
+            let Some(room) = self.room_or_squeeze(strip, bar, br, left, top, size.cx, right, s, &lay) else {
+                return true;
+            };
             if !sensor {
                 self.rooms.borrow_mut().insert(bar.0 as isize, room);
             }
@@ -5036,7 +5048,12 @@ impl App {
                 }
             }
             // Not enough room beside the task buttons: rings, else hidden here (see tick).
-            let room = dock.is_some() || self.room_or_squeeze(self.strip, self.taskbar, bar, left, top, self.mv.size.cx, right, self.scale(), &lay);
+            let room = if dock.is_some() {
+                Some(true)
+            } else {
+                self.room_or_squeeze(self.strip, self.taskbar, bar, left, top, self.mv.size.cx, right, self.scale(), &lay)
+            };
+            let Some(room) = room else { return };
             self.rooms.borrow_mut().insert(self.taskbar.0 as isize, room);
             if room {
                 self.no_room_since = None;
@@ -5243,7 +5260,10 @@ impl App {
                 }
             }
         }
-        self.history.prune(now);
+        if self.history_pruned.is_none_or(|last| last.elapsed().as_secs() >= 60) {
+            self.history.prune(now);
+            self.history_pruned = Some(Instant::now());
+        }
         self.finish_history_save();
         let live = dashboard_open();
         if live {
@@ -6142,7 +6162,7 @@ impl App {
     /// Left click on a DPI chip: the mouse switches to that stage.
     fn card_click(&mut self) {
         let Some(content) = self.card_anim.content.clone() else { return };
-        let Some((slot, _)) = self.card_dpi_slot(&content) else { return };
+        let Some((slot, value)) = self.card_dpi_slot(&content) else { return };
         let Some(d) = self.devices.get(&content.key) else { return };
         if d.status.dpi.as_ref().map(|s| s.active) == Some(slot) {
             return;
@@ -6154,7 +6174,7 @@ impl App {
         let key = content.key.clone();
         let main = self.main;
         batteryhub::window_results::spawn(main, WM_DPI_DONE, move || {
-            let dpi = batteryhub::drivers::razer::set_dpi_stage(vid, pid, slot);
+            let dpi = if vid == 0x046D { batteryhub::drivers::logitech::set_dpi(&key, value) } else { batteryhub::drivers::razer::set_dpi_stage(vid, pid, slot) };
             batteryhub::drivers::razer::BUSY.store(false, std::sync::atomic::Ordering::Relaxed);
             (key, dpi)
         });
@@ -6586,6 +6606,20 @@ impl App {
         self.scanned = true;
         dbg_log(&format!("poll started (device change: {}, rescan: {rescan}, interval: {} min)", self.devchange, refresh_minutes()));
         ui::poll_async(self.main, WM_POLL_DONE, rescan);
+    }
+
+    /// True when the caller must not start a read now: a game is full screen (#1036), or it just
+    /// left and the one full read that makes up for the skipped ones starts here.
+    fn game_pause(&mut self) -> bool {
+        if paused_for_game() {
+            self.poll_skipped = true;
+            return true;
+        }
+        let skipped = std::mem::take(&mut self.poll_skipped);
+        if skipped {
+            self.start_poll();
+        }
+        skipped
     }
 
     /// Hardware whose state can change without a Windows device notification.
@@ -7133,7 +7167,7 @@ impl App {
     /// Fresh readings for open dashboards (they show the live level and state).
     fn send_to_dashboards(&self) {
         if batteryhub::dashboard::any_open() {
-            batteryhub::dashboard::send_statuses(self.main, &self.dashboard_devices());
+            batteryhub::dashboard::send_statuses(self.main, self.dashboard_devices());
         }
     }
 
@@ -7639,6 +7673,18 @@ fn set_up_cpu_temperature(main: HWND, strip: HWND) {
     });
 }
 
+/// Takes the processor temperature's helper and driver away again; the administrator prompt is the
+/// confirmation.
+fn remove_cpu_temperature(main: HWND, strip: HWND) {
+    let strip = strip.0 as usize;
+    batteryhub::window_results::spawn(main, WM_CPU_REMOVED, move || {
+        let helper = batteryhub::cpuhelper::helper_exe();
+        // This program does the removing, so the folder holds nothing that runs.
+        let exe = std::env::current_exe().unwrap_or(helper);
+        (batteryhub::cpuhelper::run_elevated(&exe, batteryhub::cpuhelper::REMOVE_ARG), strip)
+    });
+}
+
 fn message(owner: HWND, text: &str, style: MESSAGEBOX_STYLE) -> MESSAGEBOX_RESULT {
     unsafe {
         let _ = SetForegroundWindow(owner);
@@ -7884,6 +7930,39 @@ fn refresh_on_change() -> bool {
         }
         v => v != 0,
     }
+}
+
+/// No battery reads while a full-screen game is in focus: they make some games stutter (#1036).
+/// Off by default.
+fn pause_in_games() -> bool {
+    batteryhub::util::reg_get_dword(SETTINGS_KEY, "PauseInGames").unwrap_or(0) != 0
+}
+
+fn paused_for_game() -> bool {
+    pause_in_games() && game_in_front()
+}
+
+/// The window in focus is full screen (exclusive or borderless): Windows says a full-screen program
+/// is running, and the foreground window covers its whole monitor (so not while another window
+/// has the focus, e.g. on a second monitor).
+fn game_in_front() -> bool {
+    use windows::Win32::UI::Shell::{QUNS_BUSY, QUNS_RUNNING_D3D_FULL_SCREEN, SHQueryUserNotificationState};
+    unsafe {
+        if !SHQueryUserNotificationState().is_ok_and(|s| s == QUNS_BUSY || s == QUNS_RUNNING_D3D_FULL_SCREEN) {
+            return false;
+        }
+        let front = GetForegroundWindow();
+        let mut window = RECT::default();
+        let mut info = MONITORINFO { cbSize: size_of::<MONITORINFO>() as u32, ..Default::default() };
+        GetWindowRect(front, &mut window).is_ok()
+            && GetMonitorInfoW(MonitorFromWindow(front, MONITOR_DEFAULTTONEAREST), &mut info).as_bool()
+            && covers(window, info.rcMonitor)
+    }
+}
+
+/// `window` reaches every edge of `screen`.
+fn covers(window: RECT, screen: RECT) -> bool {
+    window.left <= screen.left && window.top <= screen.top && window.right >= screen.right && window.bottom >= screen.bottom
 }
 
 /// Check for updates when BatteryHub starts (default off).
@@ -8416,7 +8495,7 @@ unsafe fn show_dpi_menu(owner: HWND) -> bool {
         let _ = AppendMenuW(menu, MF_STRING, ID_DPI_EDIT, &windows::core::HSTRING::from(tr("Modify DPI")));
         let mut pt = POINT::default();
         let _ = GetCursorPos(&mut pt);
-        let cmd = TrackPopupMenu(menu, TPM_RETURNCMD | TPM_RIGHTBUTTON, pt.x, pt.y, None, owner, None);
+        let cmd = TrackPopupMenu(menu, TPM_RETURNCMD | TPM_LEFTBUTTON, pt.x, pt.y, None, owner, None);
         let _ = DestroyMenu(menu);
         cmd.0 as usize == ID_DPI_EDIT
     }
@@ -8563,8 +8642,11 @@ unsafe fn show_menu(from: Option<HWND>) {
                         let _ = AppendMenuW(sub, MF_STRING | check(on), id, &windows::core::HSTRING::from(tr(label)));
                         icons.set(sub, id as u32, false, ui::glyph::CHIP);
                     }
-                    if !batteryhub::cpuhelper::installed() && batteryhub::cputemp::read().is_none() {
+                    if !batteryhub::cpuhelper::ready() && batteryhub::cputemp::read().is_none() {
                         let _ = AppendMenuW(sub, MF_STRING, ID_CPU_ADMIN, &windows::core::HSTRING::from(tr("CPU temperature: allow with administrator rights...")));
+                    }
+                    if batteryhub::cpuhelper::installed() {
+                        let _ = AppendMenuW(sub, MF_STRING, ID_CPU_REMOVE, &windows::core::HSTRING::from(tr("Remove the CPU temperature driver...")));
                     }
                     let _ = AppendMenuW(sub, MF_SEPARATOR, 0, windows::core::PCWSTR::null());
                     let (text_off, hot_from, units) = with_app(|a| (a.temp_text_off, a.hot_from, a.temperature_unit)).unwrap_or_default();
@@ -8743,6 +8825,10 @@ unsafe fn show_menu(from: Option<HWND>) {
                 let on_change = if refresh_on_change() { MF_CHECKED } else { MF_UNCHECKED };
                 let _ = AppendMenuW(settings_menu, MF_STRING | on_change, ID_ON_CHANGE, &windows::core::HSTRING::from(tr("Refresh when a device connects or disconnects")));
                 icons.set(settings_menu, ID_ON_CHANGE as u32, false, ui::glyph::USB);
+                let _ = AppendMenuW(settings_menu, MF_STRING | check(pause_in_games()), ID_PAUSE_IN_GAMES, &windows::core::HSTRING::from(tr("Pause battery reads while a game is full screen")));
+                icons.set(settings_menu, ID_PAUSE_IN_GAMES as u32, false, ui::glyph::SILENT);
+                let _ = AppendMenuW(settings_menu, MF_STRING | check(batteryhub::drivers::razer::dpi_shown()), ID_MOUSE_DPI, &windows::core::HSTRING::from(tr("Mouse DPI on the hover card (Razer, Logitech)")));
+                icons.set(settings_menu, ID_MOUSE_DPI as u32, false, ui::glyph::TOUCH);
                 let _ = AppendMenuW(
                     settings_menu,
                     MF_STRING | check(ps_bluetooth()),
@@ -8881,7 +8967,7 @@ unsafe fn show_menu(from: Option<HWND>) {
             ui::set_menu_theme(owner, dark);
             // Drawn like Windows 11's own context menus (rows, icons, highlight, chevrons).
             let modern = ui::ModernMenu::apply(menu, &icons, owner, dark);
-            let cmd = TrackPopupMenu(menu, TPM_RETURNCMD | TPM_RIGHTBUTTON | TPM_BOTTOMALIGN, pt.x, pt.y, None, owner, None);
+            let cmd = TrackPopupMenu(menu, TPM_RETURNCMD | TPM_LEFTBUTTON | TPM_BOTTOMALIGN, pt.x, pt.y, None, owner, None);
             // Whatever the mouse crossed while the menu was open does not open the card.
             with_app(|a| a.hide_tip());
             drop(modern);
@@ -9071,13 +9157,14 @@ unsafe fn show_menu(from: Option<HWND>) {
                 ID_CPU_TEMPERATURE => {
                     // Switched on with nothing to read it from: administrator rights first.
                     let off = !look.sources.cpu_temp;
-                    if off && !batteryhub::cpuhelper::installed() && batteryhub::cputemp::read().is_none() {
+                    if off && !batteryhub::cpuhelper::ready() && batteryhub::cputemp::read().is_none() {
                         set_up_cpu_temperature(main, target);
                     } else {
                         with_app(|a| a.set_look(target, None, |l| l.sources.cpu_temp = !l.sources.cpu_temp));
                     }
                 }
                 ID_CPU_ADMIN => set_up_cpu_temperature(main, target),
+                ID_CPU_REMOVE => remove_cpu_temperature(main, target),
                 ID_GPU_TEMPERATURE => {
                     with_app(|a| a.set_look(target, None, |l| l.sources.gpu_temp = !l.sources.gpu_temp));
                 }
@@ -9201,6 +9288,17 @@ unsafe fn show_menu(from: Option<HWND>) {
                     let on = !refresh_on_change();
                     save_dword("RefreshOnDeviceChange", on as u32);
                     ON_CHANGE.store(on as u8, std::sync::atomic::Ordering::Relaxed);
+                }
+                ID_PAUSE_IN_GAMES => save_dword("PauseInGames", !pause_in_games() as u32),
+                ID_MOUSE_DPI => {
+                    let on = !batteryhub::drivers::razer::dpi_shown();
+                    save_dword(batteryhub::drivers::razer::DPI_VALUE, on as u32);
+                    with_app(|a| {
+                        if !on {
+                            a.devices.values_mut().for_each(|t| t.status.dpi = None);
+                        }
+                        a.start_poll();
+                    });
                 }
                 ID_PS_BLUETOOTH => {
                     save_dword(batteryhub::drivers::playstation::BT_FULL_VALUE, !ps_bluetooth() as u32);
@@ -10340,13 +10438,23 @@ extern "system" fn main_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LR
             }
             WM_TIMER => {
                 with_app(|a| match wp.0 {
-                    TIMER_POLL => a.start_poll(),
+                    TIMER_POLL => {
+                        if !a.game_pause() {
+                            a.start_poll();
+                        }
+                    }
                     TIMER_DEVCHANGE => {
                         let _ = KillTimer(Some(hwnd), TIMER_DEVCHANGE);
                         a.devchange = true;
-                        a.start_poll();
+                        if !a.game_pause() {
+                            a.start_poll();
+                        }
                     }
-                    TIMER_QUICK => a.start_quick(),
+                    TIMER_QUICK => {
+                        if !a.game_pause() {
+                            a.start_quick();
+                        }
+                    }
                     TIMER_VIBRATION => a.poll_for_vibration(),
                     TIMER_NOTIFY => {
                         a.end_notify();
@@ -10388,7 +10496,7 @@ extern "system" fn main_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LR
                     TIMER_BTWATCH => {
                         // Bluetooth connect / disconnect does not add or remove device nodes, so
                         // Windows sends no device-change message for it: compare a signature.
-                        if refresh_on_change() {
+                        if refresh_on_change() && !paused_for_game() {
                             let sig = batteryhub::drivers::bluetooth::connection_signature();
                             if sig != a.bt_sig {
                                 a.bt_sig = sig;
@@ -10428,6 +10536,9 @@ extern "system" fn main_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LR
             }
             WM_FOREGROUND => {
                 with_app(|a| {
+                    if a.poll_skipped {
+                        a.game_pause();
+                    }
                     if a.strip_popup {
                         a.place();
                     }
@@ -10450,6 +10561,19 @@ extern "system" fn main_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LR
                 // Shown outside the timer handler, so the app is not borrowed while the box is open.
                 if let Some(text) = batteryhub::window_results::take::<String>(hwnd, msg, wp) {
                     message(hwnd, &text, MB_OK | MB_ICONINFORMATION);
+                }
+                LRESULT(0)
+            }
+            WM_CPU_REMOVED => {
+                let Some((code, strip)) = batteryhub::window_results::take::<(Option<u32>, usize)>(hwnd, msg, wp) else { return LRESULT(0) };
+                // None: the administrator prompt was declined.
+                if let Some(code) = code {
+                    with_app(|a| a.set_look(HWND(strip as *mut _), None, |l| l.sources.cpu_temp = false));
+                    if code == 0 {
+                        message(hwnd, &tr("The CPU temperature helper was removed. PawnIO stays if it was installed before BatteryHub."), MB_OK | MB_ICONINFORMATION);
+                    } else {
+                        message(hwnd, &tr("Removing the CPU temperature driver did not finish. Try again."), MB_OK | MB_ICONWARNING);
+                    }
                 }
                 LRESULT(0)
             }
@@ -10814,6 +10938,14 @@ fn main() {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn only_a_window_that_covers_its_monitor_counts_as_full_screen() {
+        let screen = super::RECT { left: 0, top: 0, right: 1920, bottom: 1080 };
+        assert!(super::covers(screen, screen));
+        assert!(super::covers(super::RECT { left: -8, top: -8, right: 1928, bottom: 1088 }, screen));
+        assert!(!super::covers(super::RECT { bottom: 1032, ..screen }, screen));
+    }
+
     use super::*;
 
     #[test]
@@ -10822,6 +10954,21 @@ mod tests {
         let text = format!("2.2 {page}\n2.1 https://example.com/x\nnonsense\n");
         assert_eq!(parse_releases(&text), [("2.2".to_string(), page)]);
         assert!(parse_releases("").is_empty());
+    }
+
+    #[test]
+    fn monitor_choice_uses_stable_identity() {
+        let ids = [r"\\?\DISPLAY#AUO7EAD#4&123456#0&0#{monitor}".to_string(), r"\\?\DISPLAY#GSM5C7A#5&abcdef#0&0#{monitor}".to_string()];
+        assert_eq!(find_monitor(&ids, &ids[1]), Some(1));
+        // A MUX switch can change the instance part while the laptop panel keeps its model.
+        assert_eq!(find_monitor(&ids, r"\\?\DISPLAY#AUO7EAD#9&new-instance#0&0#{monitor}"), Some(0));
+        assert_eq!(find_monitor(&ids, r"\\?\DISPLAY#UNKNOWN#4&123456#0&0#{monitor}"), None);
+        assert_eq!(find_monitor(&ids, r"\\.\DISPLAY9"), None);
+
+        let fallback = [r"\\.\DISPLAY1".to_string(), r"\\.\DISPLAY2".to_string()];
+        assert_eq!(find_monitor(&fallback, r"\\.\DISPLAY2"), Some(1));
+        let twins = [ids[0].clone(), r"\\?\DISPLAY#AUO7EAD#8&another-panel#0&0#{monitor}".to_string()];
+        assert_eq!(find_monitor(&twins, r"\\?\DISPLAY#AUO7EAD#9&new-instance#0&0#{monitor}"), None);
     }
 
     #[test]

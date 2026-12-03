@@ -193,6 +193,21 @@ struct Slot {
     seen: Option<u32>,
     running: bool,
     last: Option<(Instant, Reading)>,
+    accessed: Option<Instant>,
+}
+
+const MAX_SLOTS: usize = 128;
+const SLOT_IDLE: Duration = Duration::from_secs(15 * 60);
+
+fn reserve_slot(slots: &mut HashMap<String, Slot>, id: &str, now: Instant) -> bool {
+    slots.retain(|key, slot| key == id || slot.running || slot.accessed.is_some_and(|at| now.saturating_duration_since(at) < SLOT_IDLE));
+    if slots.len() >= MAX_SLOTS && !slots.contains_key(id) {
+        let oldest = slots.iter().filter(|(_, slot)| !slot.running).min_by_key(|(_, slot)| slot.accessed).map(|(key, _)| key.clone());
+        let Some(oldest) = oldest else { return false };
+        slots.remove(&oldest);
+    }
+    slots.entry(id.to_string()).or_default().accessed = Some(now);
+    true
 }
 
 fn slots() -> &'static Mutex<HashMap<String, Slot>> {
@@ -224,7 +239,10 @@ pub(super) fn cached(id: &str, every: u64, keep: u64, wait_first: bool, read: im
     let mut first = None;
     {
         let mut m = slots().lock().ok()?;
-        let slot = m.entry(id.to_string()).or_default();
+        if !reserve_slot(&mut m, id, Instant::now()) {
+            return None;
+        }
+        let slot = m.get_mut(id)?;
         let reads = READS.load(Ordering::Relaxed);
         if slot.seen.is_some_and(|n| reads.wrapping_sub(n) > 1) {
             (slot.tried, slot.failures) = (None, 0);
@@ -240,7 +258,7 @@ pub(super) fn cached(id: &str, every: u64, keep: u64, wait_first: bool, read: im
             std::thread::spawn(move || {
                 let got = read();
                 if let Ok(mut m) = slots().lock() {
-                    let slot = m.entry(id).or_default();
+                    let Some(slot) = m.get_mut(&id) else { return };
                     slot.running = false;
                     slot.failures = if got.is_some() { 0 } else { slot.failures + 1 };
                     if let Some(mut r) = got {
@@ -429,5 +447,22 @@ mod tests {
             read(4).is_some_and(|r| r.percent == 3)
         });
         assert!(heard);
+    }
+
+    #[test]
+    fn cache_evicts_old_idle_slots_and_preserves_in_flight_reads() {
+        let now = Instant::now();
+        let stale = now - SLOT_IDLE;
+        let mut cache = HashMap::from([
+            ("running".into(), Slot { running: true, accessed: Some(stale), ..Default::default() }),
+            ("stale".into(), Slot { accessed: Some(stale), ..Default::default() }),
+        ]);
+        assert!(reserve_slot(&mut cache, "fresh", now));
+        assert!(!cache.contains_key("stale"));
+        for index in 0..MAX_SLOTS {
+            assert!(reserve_slot(&mut cache, &index.to_string(), now));
+        }
+        assert_eq!(cache.len(), MAX_SLOTS);
+        assert!(cache.contains_key("running"));
     }
 }

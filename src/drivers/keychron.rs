@@ -19,6 +19,8 @@
 //!   HaloBattery (MIT, providers/keychron.py, after keychron-battery-dkms). Only this read is sent.
 //!   The Link-KM receiver (D026) answers it too for a mouse such as the M6 8K (HaloBattery #270,
 //!   checked there against Keychron Launcher); a Nape Pro on it is keychron_nape.rs's, polled first.
+//!   The JZ (Jingdong) M5's receivers 362D:D107 / D108 speak it too (a rebranded Keychron Launcher,
+//!   github.com/V-Conet/wukong-driver, MIT, docs/PROTOCOL.md, tested there on D107; #1001).
 #![allow(clippy::doc_overindented_list_items)]
 use std::collections::{HashMap, HashSet};
 use std::sync::Mutex;
@@ -234,36 +236,38 @@ fn poll_8k(ctx: &mut PollContext) {
     // D029 / D026: a mouse on this receiver answers the same read (D029: the original C++ BatteryHub,
     // checked there with an M6); these receivers also serve other devices, so they are only listed
     // once they answer.
-    for (pid, name, via) in [
-        (0xD048u16, "Keychron M5", "USB cable"),
-        (0xD028, "Keychron Ultra-Link 8K", "2.4 GHz receiver"),
-        (0xD029, "Keychron mouse", "2.4 GHz receiver"),
-        (0xD026, "Keychron mouse", "2.4 GHz receiver"),
+    for (vid, pid, name, via) in [
+        (VID, 0xD048u16, "Keychron M5", "USB cable"),
+        (VID, 0xD028, "Keychron Ultra-Link 8K", "2.4 GHz receiver"),
+        (VID, 0xD029, "Keychron mouse", "2.4 GHz receiver"),
+        (VID, 0xD026, "Keychron mouse", "2.4 GHz receiver"),
         // The TurboLink 8K receiver and the G6 HE 8K on its cable, with the same collection (the
         // original C++ BatteryHub 1.1.3, from user reports; not tried on hardware).
-        (0xD05A, "Keychron TurboLink 8K", "2.4 GHz receiver"),
-        (0xD09D, "Keychron G6 HE 8K", "USB cable"),
+        (VID, 0xD05A, "Keychron TurboLink 8K", "2.4 GHz receiver"),
+        (VID, 0xD09D, "Keychron G6 HE 8K", "USB cable"),
+        (0x362D, 0xD107, "JZ mouse", "2.4 GHz receiver"),
+        (0x362D, 0xD108, "JZ mouse", "2.4 GHz receiver"),
     ] {
-        if ctx.is_claimed(VID, pid) {
+        if ctx.is_claimed(vid, pid) {
             continue;
         }
-        let colls = ctx.find(VID, pid, |c| c.page() == 0xFFC1 && c.usage() == 0x0001 && c.in_len() == 64 && c.out_len() == 64);
+        let colls = ctx.find(vid, pid, |c| c.page() == 0xFFC1 && c.usage() == 0x0001 && c.in_len() == 64 && c.out_len() == 64);
         let Some(d) = colls.first().and_then(HidDev::open) else { continue };
         let base = DeviceStatus {
             key: format!("keychron:{}", hex4(pid).to_lowercase()),
             name: name.into(),
             kind: DeviceKind::Mouse,
             via: via.into(),
-            hw: Some((VID, pid)),
+            hw: Some((vid, pid)),
             grace_sec: 1800,
             ..Default::default()
         };
         let s = match (0..3).find_map(|_| d.ask(&vgn_kc2::request(), 500, vgn_kc2::status)) {
             Some((percent, charging)) => DeviceStatus { percent, charging, ..base },
-            None if matches!(pid, 0xD029 | 0xD026 | 0xD05A) => continue,
+            None if vid != VID || matches!(pid, 0xD029 | 0xD026 | 0xD05A) => continue,
             None => DeviceStatus { connected: false, ..base },
         };
-        ctx.add(s, VID, pid);
+        ctx.add(s, vid, pid);
     }
 }
 

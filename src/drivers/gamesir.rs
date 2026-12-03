@@ -16,7 +16,7 @@
 //!  * the other editions of the G7 Pro in GameSir Connect's table, asked with 0F 0B, "read current
 //!    profile" (HaloBattery, MIT, providers/gamesir.py).
 use crate::device::{DeviceKind, DeviceStatus, PollContext};
-use crate::hid::{HidColl, HidDev};
+use crate::hid::{self, HidColl, HidDev};
 use crate::util::Deadline;
 
 const VID: u16 = 0x3537;
@@ -49,6 +49,10 @@ const PADS: [(u16, bool, &str, u8); 16] = [
 
 pub fn supports(vid: u16, pid: u16) -> bool {
     vid == VID && (pid == STATUS_PAD || PADS.iter().any(|p| p.0 == pid))
+}
+
+fn is_cyclone_product(product: &str) -> bool {
+    product.to_ascii_lowercase().contains("cyclone")
 }
 
 fn battery(report: &[u8]) -> Option<(i32, bool)> {
@@ -117,7 +121,10 @@ pub fn poll(ctx: &mut PollContext) {
         if ctx.is_claimed(VID, pid) {
             continue;
         }
-        let colls = ctx.find(VID, pid, |c| c.page() == 0xFFF0 && c.usage() == 0x0040 && c.in_len() >= 64 && c.out_len() >= 64);
+        let mut colls = ctx.find(VID, pid, |c| c.page() == 0xFFF0 && c.usage() == 0x0040 && c.in_len() >= 64 && c.out_len() >= 64);
+        if pid == CYCLONE_CHARGING {
+            colls.retain(|c| is_cyclone_product(&hid::product_string(c)));
+        }
         if colls.is_empty() {
             continue;
         }
@@ -142,6 +149,15 @@ pub fn poll(ctx: &mut PollContext) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn shared_usb_id_requires_a_cyclone_product_name() {
+        assert!(is_cyclone_product("GameSir Cyclone 2"));
+        assert!(is_cyclone_product("GAMESIR CYCLONE 2"));
+        assert!(!is_cyclone_product("GameSir G7 Pro 8K"));
+        assert!(!is_cyclone_product("Gamepad"));
+        assert!(!is_cyclone_product(""));
+    }
 
     #[test]
     fn reads_charge_from_a_populated_status_report() {

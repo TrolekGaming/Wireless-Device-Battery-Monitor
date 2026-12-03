@@ -24,6 +24,9 @@
 //! byte 6 = 00 = headset off, 51 0B with byte 8 = 04 = battery (byte 10 level, byte 12 = 02 charging).
 //! The fixed request is the PRO X 2's own and is never sent to the G522 or the A20 X. Only these reads are sent; no
 //! setting is changed.
+//!
+//! The G522 on its USB cable (046D:0B19) has no bridge: the same Root lookup of 0104 and the same
+//! battery read go to the headset direct (read and checked by its owner, golxs, on Discord).
 use std::collections::HashMap;
 use std::sync::Mutex;
 
@@ -269,7 +272,41 @@ fn read(c: &HidColl, pre: &[u8], legacy: bool) -> Result<(i32, bool, bool), Erro
     }
 }
 
+const G522_DONGLE: u16 = 0x0B18;
+const G522_CABLE: u16 = 0x0B19;
+const G522_PRE: &[u8] = &[0x50, 0x23];
+
+fn read_cable(c: &HidColl) -> Option<(i32, bool, bool)> {
+    let d = HidDev::open(c)?;
+    let index = *ask_direct(&d, G522_PRE, 0x00, 0x00, &feature_params(FEATURE_BATTERY)).ok()?.first().filter(|&&i| i != 0)?;
+    parse_battery(&ask_direct(&d, G522_PRE, index, 0x00, &[]).ok()?)
+}
+
+/// One entry for the headset: the cable's reading wins over the receiver's.
+fn poll_g522_cable(ctx: &mut PollContext) {
+    if ctx.is_claimed(VID, G522_CABLE) {
+        return;
+    }
+    let colls = ctx.find(VID, G522_CABLE, |c| c.page() == 0xFFA0 && c.usage() == 0x0001 && c.in_len() >= 64 && c.out_len() >= 64);
+    let Some((percent, charging, full)) = colls.iter().find_map(read_cable) else { return };
+    let s = DeviceStatus {
+        key: format!("logi-centurion:{}", hex4(G522_DONGLE)),
+        name: "Logitech G522 LIGHTSPEED".into(),
+        kind: DeviceKind::Headset,
+        via: "USB cable".into(),
+        hw: Some((VID, G522_CABLE)),
+        grace_sec: 60,
+        percent,
+        charging,
+        full,
+        ..Default::default()
+    };
+    ctx.add(s, VID, G522_CABLE);
+    ctx.claim(VID, G522_DONGLE);
+}
+
 pub fn poll(ctx: &mut PollContext) {
+    poll_g522_cable(ctx);
     for (pid, pre, name, legacy) in MODELS {
         poll_model(ctx, pid, pre, name, legacy);
     }
@@ -315,6 +352,15 @@ mod tests {
 
     const P: &[u8] = &[REPORT];
     const G522: &[u8] = &[0x50, 0x23];
+
+    #[test]
+    fn g522_on_its_cable() {
+        // The owner's replies: feature 0104 at index 5, then 67 %, charging.
+        let root = [0x50, 0x23, 0x06, 0x00, 0x00, 0x01, 0x05, 0x00, 0x03];
+        assert_eq!(payload(G522, &root).and_then(|p| direct_reply(p, 0)).unwrap()[0], 5);
+        let battery = [0x50, 0x23, 0x06, 0x00, 0x05, 0x01, 0x43, 0x46, 0x02];
+        assert_eq!(payload(G522, &battery).and_then(|p| direct_reply(p, 5)).and_then(|d| parse_battery(&d)), Some((67, true, false)));
+    }
 
     fn rx(p: &[u8]) -> [u8; 64] {
         frame(P, p)

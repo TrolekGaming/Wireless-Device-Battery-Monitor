@@ -550,26 +550,12 @@ impl Key {
 
 /// Product version from an exe's version resource ("1.0.1" or "1.0.1.1"), if it has one.
 pub fn file_version(path: &std::path::Path) -> Option<String> {
-    use windows::Win32::Storage::FileSystem::{GetFileVersionInfoSizeW, GetFileVersionInfoW, VS_FIXEDFILEINFO, VerQueryValueW};
-    let name = HSTRING::from(path.as_os_str());
-    unsafe {
-        let size = GetFileVersionInfoSizeW(&name, None);
-        if size == 0 {
-            return None;
-        }
-        let mut data = vec![0u8; size as usize];
-        GetFileVersionInfoW(&name, None, size, data.as_mut_ptr().cast()).ok()?;
-        let mut info: *mut core::ffi::c_void = std::ptr::null_mut();
-        let mut len = 0u32;
-        if !VerQueryValueW(data.as_ptr().cast(), windows::core::w!("\\"), &mut info, &mut len).as_bool() || info.is_null() {
-            return None;
-        }
-        let f = &*(info as *const VS_FIXEDFILEINFO);
-        let v = format!("{}.{}.{}.{}", f.dwProductVersionMS >> 16, f.dwProductVersionMS & 0xFFFF, f.dwProductVersionLS >> 16, f.dwProductVersionLS & 0xFFFF);
-        // "1.0.1.0" -> "1.0.1"; a fourth part is kept when set ("1.0.1.1").
-        Some(v.strip_suffix(".0").map(str::to_string).unwrap_or(v))
-    }
+    let [major, minor, patch, build] = file_version::product_version(path)?;
+    Some(if build == 0 { format!("{major}.{minor}.{patch}") } else { format!("{major}.{minor}.{patch}.{build}") })
 }
+
+#[path = "../res/file_version.rs"]
+mod file_version;
 
 #[cfg(test)]
 mod tests {

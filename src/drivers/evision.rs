@@ -33,9 +33,12 @@ const RECEIVER_EVERY: Duration = Duration::from_secs(10 * 60);
 const SILENT_EVERY: Duration = Duration::from_secs(2 * 60);
 
 /// Product strings (receiver and cable) and whether VGN HUB's variant of the request is used.
-const MODELS: [(&str, bool); 17] = [
+const MODELS: [(&str, bool); 19] = [
     ("ATK V75X 2.4G Dongle", false),
     ("ATK V75X", false),
+    // The same keyboard under the VXE name, as its owner's receiver calls itself.
+    ("VXE V75X 2.4G Dongle", false),
+    ("VXE V75X", false),
     ("VGN S99 2.4G Dongle", true),
     ("VGN S99", true),
     ("VGN V98pro V2 2.4G Dongle", true),
@@ -79,6 +82,10 @@ pub fn request(seq: u16, vgn: bool) -> [u8; 32] {
 pub fn parse(r: &[u8], seq: u16) -> Option<Option<(i32, bool)>> {
     let [lo, hi] = seq.to_le_bytes();
     if r.len() < 10 || r[0] != REPORT || r[1] != lo || r[2] != hi || r[3] != CMD_BATTERY || r[5] != 0 || r[6] != 0 {
+        return None;
+    }
+    // The request echoed back: the Rainy75's receiver does that long before the answer (#1056).
+    if r[8] == 0 && r[9] == 0 {
         return None;
     }
     Some((r[8] <= 100 && r[9] <= 2).then(|| (r[8] as i32, r[9] != 0)))
@@ -227,6 +234,34 @@ fn poll_celeris(ctx: &mut PollContext) {
     ctx.add(s, vid, pid);
 }
 
+/// WOBKEY Rainy75 (a "Wireless Gaming Keyboard" too) answers only the request whose sequence is the
+/// checksum, and over its receiver only after some 4-15 s of repeated requests (#1056, #1061, both
+/// owners' frames; also zzixxxx/Rainy75Desktop). Read on a thread of its own, and a request is sent
+/// only while no key was touched for a moment: one sent during a key-up can make the key repeat.
+const SLOW_MS: u64 = 20_000;
+const SLOW_RESEND: Duration = Duration::from_millis(1500);
+
+fn slow_read(c: &HidColl) -> Option<(i32, bool)> {
+    let d = HidDev::open(c)?;
+    d.flush();
+    let mut ask = [0u8; 64];
+    ask[..32].copy_from_slice(&request(G3M_SUM, true));
+    let end = Deadline::in_ms(SLOW_MS);
+    let mut sent: Option<Instant> = None;
+    while !end.passed() {
+        if sent.is_none_or(|t| t.elapsed() >= SLOW_RESEND) && super::aula::idle() >= Duration::from_millis(500) {
+            if !d.write(&ask) {
+                return None;
+            }
+            sent = Some(Instant::now());
+        }
+        if let Some(Some(reading)) = d.read(200).and_then(|r| parse(&r, G3M_SUM)) {
+            return Some(reading);
+        }
+    }
+    None
+}
+
 pub fn poll(ctx: &mut PollContext) {
     poll_celeris(ctx);
     poll_others(ctx);
@@ -251,8 +286,18 @@ pub fn poll(ctx: &mut PollContext) {
             }
             st.last = got.map(|reading| (reading, crate::history::now_secs()));
         }
-        let (reading, answered_once) = (st.last, st.answered_once);
+        let (mut reading, mut answered_once) = (st.last, st.answered_once);
         drop(st);
+        if reading.is_none() && name == GENERIC_NAME {
+            let c = c.clone();
+            let slow = super::bt_link::cached(&format!("evision-slow:{pid:04x}"), RECEIVER_EVERY.as_secs(), 3600, false, move || {
+                slow_read(&c).map(|(level, charging)| super::bt_link::Reading::level(level, charging))
+            });
+            if let Some(r) = slow {
+                reading = Some(((r.percent, r.charging), r.measured_at.unwrap_or_else(crate::history::now_secs)));
+                answered_once = true;
+            }
+        }
         let mut s = DeviceStatus {
             key: "evision:5088".into(), // one entry for the keyboard on either connection
             name,
@@ -331,6 +376,11 @@ mod tests {
         assert_eq!(parse(&r, 5), Some(Some((93, true))));
         r[8] = 101;
         assert_eq!(parse(&r, 5), Some(None));
+        // The Rainy75's receiver: its echo of the request, then the answer (#1056).
+        r[..10].copy_from_slice(&[0x04, 0x20, 0x00, 0x1A, 0x06, 0, 0, 0, 0, 0]);
+        assert_eq!(parse(&r, G3M_SUM), None);
+        r[8] = 100;
+        assert_eq!(parse(&r, G3M_SUM), Some(Some((100, false))));
     }
 
     #[test]

@@ -60,6 +60,8 @@ fn keyboard_name(pid: u16) -> Option<&'static str> {
         0x1AB0 => "ROG Strix Scope II 96 Wireless",
         0x1B7A => "ROG Strix Scope II 96 RX Wireless",
         0x1B06 => "ROG Falchion RX Low Profile",
+        // Seen in the pair list by its owner, read by v2.1.1's generic keyboard read (#1094).
+        0x1E5D => "ROG Strix Morph 96 Wireless",
         _ => return None,
     })
 }

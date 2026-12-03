@@ -22,9 +22,14 @@ const DONGLE: u16 = 0x1B84;
 const CABLE: u16 = 0x1B82;
 const KEY: &str = "rog:pelta";
 /// (pid, key, name, cable). The Delta II (#252) answers the same reads, as the original C++
-/// BatteryHub does it (GPL-3.0, src/drivers/rog.cpp); not tried on hardware here.
-const MODELS: [(u16, &str, &str, bool); 3] =
-    [(DONGLE, KEY, "ROG Pelta", false), (CABLE, KEY, "ROG Pelta", true), (0x1AFA, "rog:delta2", "ROG Delta II", false)];
+/// BatteryHub does it (GPL-3.0, src/drivers/rog.cpp); not tried on hardware here. 1E6B is the
+/// dongle of its Phantom Blade Zero edition, with the same collections (owner's report on #252).
+const MODELS: [(u16, &str, &str, bool); 4] = [
+    (DONGLE, KEY, "ROG Pelta", false),
+    (CABLE, KEY, "ROG Pelta", true),
+    (0x1AFA, "rog:delta2", "ROG Delta II", false),
+    (0x1E6B, "rog:delta2", "ROG Delta II", false),
+];
 /// ROG Cetra Open Wireless earbuds on their SpeedNova dongle: the levels are behind CC 12 12
 /// (left, right, case), verified on hardware against Armoury Crate for the original C++ BatteryHub.
 const CETRA: u16 = 0x1CAC;

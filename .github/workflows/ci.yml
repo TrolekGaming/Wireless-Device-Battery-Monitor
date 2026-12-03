@@ -30,15 +30,19 @@ jobs:
       - name: Unit tests (drivers, settings, removal rules)
         run: cargo test --release --locked --lib --bins
 
+      - name: Documentation tests
+        run: cargo test --release --locked --doc
+
       - name: Build the program
-        run: cargo build --release --bins
+        run: cargo build --release --locked --bins
 
       - name: Build and test the setup
         shell: pwsh
         run: |
           $env:BH_PAYLOAD_DIR = Join-Path $PWD 'target\release'
-          cargo test --release --manifest-path installer/Cargo.toml
-          cargo build --release --manifest-path installer/Cargo.toml
+          cargo test --release --locked --manifest-path installer/Cargo.toml
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cargo build --release --locked --manifest-path installer/Cargo.toml
 
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:

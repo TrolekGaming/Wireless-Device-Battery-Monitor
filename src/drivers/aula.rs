@@ -66,7 +66,7 @@ const ASLEEP_QUERY_EVERY: Duration = Duration::from_secs(60);
 const USER_AWAY: Duration = Duration::from_secs(30);
 
 /// Time since the last keyboard or mouse input; zero when Windows doesn't say.
-fn idle() -> Duration {
+pub(super) fn idle() -> Duration {
     let mut last = LASTINPUTINFO { cbSize: size_of::<LASTINPUTINFO>() as u32, dwTime: 0 };
     unsafe {
         if !GetLastInputInfo(&mut last).as_bool() {

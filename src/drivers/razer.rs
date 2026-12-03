@@ -99,6 +99,13 @@ fn kind(colls: &[HidColl], vid: u16, pid: u16, name: &str) -> DeviceKind {
     if k != DeviceKind::Other { k } else { guess_kind(name) }
 }
 
+/// Settings value (DWORD): 0 = no DPI chips on the hover card, and mice are not asked for DPI.
+pub const DPI_VALUE: &str = "MouseDpi";
+
+pub fn dpi_shown() -> bool {
+    crate::util::reg_get_dword(crate::install::TASKBAR.settings_key, DPI_VALUE) != Some(0)
+}
+
 /// A DPI write is running: the hover card and the DPI dialog share this, one write at a time.
 pub static BUSY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
@@ -243,7 +250,7 @@ pub fn poll(ctx: &mut PollContext) {
                     s.charging = ch[1] == 1;
                 }
                 // Mice keep their DPI stages on board; keyboards and headsets do not answer.
-                s.dpi = dpi_read(&d, tid);
+                s.dpi = dpi_shown().then(|| dpi_read(&d, tid)).flatten();
             }
             // Cable + receiver can report the same device; keep a live reading over an offline one.
             if let Some(e) = ctx.out[first..].iter_mut().find(|o| o.name == s.name) {

@@ -61,8 +61,6 @@ const ID_DELETE: u32 = 26;
 const ID_RESET_ICON: u32 = 27;
 /// + device in the device bar.
 const ID_DEVICE: u32 = 100;
-/// Device bar: this many characters of a name, then "...".
-const CHIP_CHARS: usize = 5;
 
 /// The Device information grid, sized to its translated labels and the available client width.
 struct InfoGrid {
@@ -214,12 +212,6 @@ fn reset_icon(from: HWND, key: &str) {
     }
 }
 
-/// A device bar label: the first characters of the name, then "...".
-pub fn short_name(name: &str) -> String {
-    let chars: Vec<char> = name.trim().chars().collect();
-    if chars.len() <= CHIP_CHARS { chars.iter().collect() } else { format!("{}...", chars[..CHIP_CHARS].iter().collect::<String>().trim_end()) }
-}
-
 fn taskbar_window() -> Option<HWND> {
     unsafe { FindWindowW(TASKBAR_CLASS, None).ok().filter(|h| !h.0.is_null()) }
 }
@@ -298,8 +290,35 @@ pub fn notify_history_changed() {
     }
 }
 
-/// Sends the current statuses (status, reported name) to every open dashboard.
-pub fn send_statuses(from: HWND, list: &[(DeviceStatus, String)]) {
+type StatusSnapshot = (usize, Vec<(DeviceStatus, String)>);
+
+struct StatusDelivery {
+    running: bool,
+    latest: Option<StatusSnapshot>,
+}
+
+static STATUS_DELIVERY: std::sync::Mutex<StatusDelivery> = std::sync::Mutex::new(StatusDelivery { running: false, latest: None });
+
+/// Queues the latest snapshot without waiting for another process's windows.
+pub fn send_statuses(from: HWND, list: Vec<(DeviceStatus, String)>) {
+    let mut delivery = STATUS_DELIVERY.lock().unwrap_or_else(|e| e.into_inner());
+    delivery.latest = Some((from.0 as usize, list));
+    if delivery.running { return; }
+    delivery.running = true;
+    std::thread::spawn(|| loop {
+        let snapshot = {
+            let mut delivery = STATUS_DELIVERY.lock().unwrap_or_else(|e| e.into_inner());
+            let Some(snapshot) = delivery.latest.take() else {
+                delivery.running = false;
+                return;
+            };
+            snapshot
+        };
+        deliver_statuses(snapshot);
+    });
+}
+
+fn deliver_statuses((from, list): StatusSnapshot) {
     let all = dashboards();
     if all.is_empty() {
         return;
@@ -310,7 +329,7 @@ pub fn send_statuses(from: HWND, list: &[(DeviceStatus, String)]) {
     for h in all {
         unsafe {
             // A dashboard that hangs must not stall the taskbar: time out after 200 ms.
-            let _ = SendMessageTimeoutW(h, WM_COPYDATA, WPARAM(from.0 as usize), LPARAM(&cds as *const _ as isize), SMTO_ABORTIFHUNG, 200, None);
+            let _ = SendMessageTimeoutW(h, WM_COPYDATA, WPARAM(from), LPARAM(&cds as *const _ as isize), SMTO_ABORTIFHUNG, 200, None);
         }
     }
 }
@@ -631,18 +650,19 @@ impl Dash {
         let fsel = self.fonts.get(self.px(13.0), 600, Face::Text);
         let gf = self.fonts.get(self.px(15.0), 400, Face::Icons);
         let offline_color = if t.dark { crate::ui::rgb(230, 179, 101) } else { t.orange };
-        let mut list = self.devices.clone();
-        if !list.iter().any(|(s, _)| s.key == self.status.key) {
-            list.push((self.status.clone(), self.reported.clone()));
+        let mut list: Vec<_> = self.devices.iter().map(|(s, _)| s).collect();
+        if !list.iter().any(|s| s.key == self.status.key) {
+            list.push(&self.status);
         }
+        let marker_room = self.px(18.0);
+        let name_width = list.iter().map(|s| b.measure(s.name.trim(), fsel).cx).max().unwrap_or(0);
+        let cw = (name_width + self.px(46.0) + marker_room).min(self.px(144.0)).min(w - 2 * pad);
+        let label_room = cw - self.px(40.0) - marker_room;
         // Every device, in as many rows as they need.
         let (mut x, mut y) = (pad, y);
-        for (i, (s, _)) in list.iter().enumerate() {
+        for (i, s) in list.iter().enumerate() {
             let sel = s.key == self.status.key;
-            let offline = !sel && !s.connected;
-            let marker_room = if offline { self.px(18.0) } else { 0 };
-            let label = short_name(&s.name);
-            let cw = (b.measure(&label, fsel).cx + self.px(46.0) + marker_room).min(w - 2 * pad);
+            let offline = !s.connected;
             if x + cw > w - pad && x > pad {
                 x = pad;
                 y += h + self.px(8.0);
@@ -679,7 +699,10 @@ impl Dash {
             } else {
                 t.dim
             };
-            b.text(&label, if sel { fsel } else { f }, c, rect(x + self.px(34.0), y, cw - self.px(40.0) - marker_room, h), DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+            let label = s.name.trim();
+            if !label.is_empty() && label_room > 0 {
+                b.text(label, if sel { fsel } else { f }, c, rect(x + self.px(34.0), y, label_room, h), DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
+            }
             if offline {
                 let (cx, cy) = ((x + cw - self.px(14.0)) as f32, y as f32 + h as f32 / 2.0);
                 let r = 4.5 * self.s;
@@ -1853,8 +1876,8 @@ mod tests {
         let (pad, width) = (28, 400);
         let theme = Theme::dark();
         for destination in [Some(POINT { x: width - pad, y: 0 }), None] {
-            let selected = DeviceStatus { key: "selected".into(), name: "Selected mouse".into(), connected: true, ..Default::default() };
-            let other = DeviceStatus { key: "other".into(), name: "Other mouse".into(), connected: true, ..Default::default() };
+            let selected = DeviceStatus { key: "selected".into(), name: "M1".into(), connected: true, ..Default::default() };
+            let other = DeviceStatus { key: "other".into(), name: "Pad".into(), connected: true, ..Default::default() };
             let mut d = Dash::new(HWND::default(), selected, String::new(), theme, 1.0, 0);
             d.devices.push((other, String::new()));
             let mut b = Buffer::new(width, 140).unwrap();
@@ -1865,6 +1888,7 @@ mod tests {
             assert_eq!(d.hover, None);
 
             d.devices[1].0.connected = false;
+            d.devices[1].0.name = "Wireless gamepad".into();
             d.hits.clear();
             b.clear(theme.bg);
             d.device_bar(&mut b, pad, width);
@@ -1880,19 +1904,19 @@ mod tests {
     }
 
     #[test]
-    fn disconnected_chips_reserve_marker_space_and_still_fit_the_device_bar() {
-        let status = |key: &str, connected, asleep| DeviceStatus {
+    fn device_chips_share_width_and_keep_the_offline_marker_when_selected() {
+        let status = |key: &str, name: &str, connected, asleep| DeviceStatus {
             key: key.into(),
-            name: "Mouse device".into(),
+            name: name.into(),
             kind: DeviceKind::Mouse,
             connected,
             asleep,
             ..Default::default()
         };
         for (theme, scale) in [(Theme::dark(), 1.0), (Theme::light(), 1.5)] {
-            let mut d = Dash::new(HWND::default(), status("selected", false, false), String::new(), theme, scale, 0);
-            d.devices.push((status("sleeping", true, true), String::new()));
-            d.devices.push((status("offline", false, false), String::new()));
+            let mut d = Dash::new(HWND::default(), status("selected", "Mouse device", false, false), String::new(), theme, scale, 0);
+            d.devices.push((status("sleeping", "Mouse", true, true), String::new()));
+            d.devices.push((status("offline", "Pad", false, false), String::new()));
             let pad = d.px(28.0);
             let width = d.px(280.0);
             let mut b = Buffer::new(width, d.px(160.0)).unwrap();
@@ -1904,8 +1928,8 @@ mod tests {
             };
             let [selected, sleeping, offline] = draw(&mut d, &mut b);
             let chip_width = |r: RECT| r.right - r.left;
-            assert_eq!(chip_width(selected), chip_width(sleeping));
-            assert_eq!(chip_width(offline), chip_width(sleeping) + d.px(18.0));
+            assert_eq!(chip_width(selected), chip_width(offline));
+            assert_eq!(chip_width(offline), chip_width(sleeping));
             assert_eq!(offline.left, pad);
             assert!(offline.top > sleeping.top && offline.right <= width - pad);
             let marker = POINT { x: offline.right - d.px(14.0), y: offline.top + d.px(17.0) };
@@ -1916,17 +1940,44 @@ mod tests {
             assert!(&*b.px() != without_tooltip.as_slice(), "hovering a disconnected chip shows its tooltip");
 
             d.status = d.devices[2].0.clone();
-            let [previously_selected, _, now_selected] = draw(&mut d, &mut b);
-            assert_eq!(chip_width(previously_selected), chip_width(offline));
-            assert_eq!(chip_width(now_selected), chip_width(selected));
+            let [previously_selected, still_sleeping, now_selected] = draw(&mut d, &mut b);
+            assert_eq!([previously_selected, still_sleeping, now_selected], [selected, sleeping, offline]);
+            let selected_fill = gui::pixel(gui::mix(theme.card, theme.accent, 0.22));
+            assert_ne!(b.px()[(marker.y * width + marker.x) as usize], selected_fill, "the selected chip still shows the offline marker");
             let without_tooltip = b.px().to_vec();
             d.mouse = Some(POINT { x: now_selected.left + d.px(14.0), y: now_selected.top + d.px(17.0) });
             d.device_tooltip(&mut b, pad, width);
             assert!(&*b.px() == without_tooltip.as_slice(), "hovering the selected chip leaves the buffer unchanged");
 
             d.devices[0].0.connected = true;
-            let [reconnected, _, _] = draw(&mut d, &mut b);
-            assert_eq!(chip_width(reconnected), chip_width(selected));
+            assert_eq!(draw(&mut d, &mut b), [selected, sleeping, offline]);
+        }
+    }
+
+    #[test]
+    fn device_chip_labels_use_the_available_pixel_width() {
+        let theme = Theme::dark();
+        let names = ["AirPods Pro", "Wireless controller with a long name"];
+        let mut d = Dash::new(HWND::default(), DeviceStatus { key: "selected".into(), ..Default::default() }, String::new(), theme, 1.0, 0);
+        for name in names {
+            d.devices.push((DeviceStatus { key: name.into(), name: name.into(), connected: true, ..Default::default() }, String::new()));
+        }
+        let width = 540;
+        let mut actual = Buffer::new(width, 100).unwrap();
+        let mut expected = Buffer::new(width, 100).unwrap();
+        d.device_bar(&mut actual, 28, width);
+        let font = d.fonts.get(13, 400, Face::Text);
+        for (i, name) in names.iter().enumerate() {
+            let chip = d.hits.rect_of(ID_DEVICE + 1 + i as u32).unwrap();
+            let label = RECT { left: chip.left + 34, right: chip.right - 24, top: chip.top, bottom: chip.bottom };
+            assert_eq!(actual.measure(name, font).cx > label.right - label.left, i == 1);
+            expected.clear(theme.card);
+            let ellipsis = if i == 1 { DT_END_ELLIPSIS } else { DRAW_TEXT_FORMAT::default() };
+            expected.text(name, font, theme.dim, label, DT_LEFT | DT_VCENTER | DT_SINGLELINE | ellipsis);
+            for y in label.top + 6..label.bottom - 6 {
+                let range = (y * width + label.left) as usize..(y * width + label.right) as usize;
+                assert_eq!(actual.px()[range.clone()], expected.px()[range], "{name}, row {y}");
+            }
         }
     }
 
@@ -2040,7 +2091,7 @@ mod tests {
     }
 
     #[test]
-    fn buds_round_trip_and_short_names() {
+    fn buds_round_trip() {
         let s = DeviceStatus {
             key: "airpods:2014:AirPods Pro".into(),
             name: "AirPods Pro".into(),
@@ -2055,7 +2106,5 @@ mod tests {
         let line = encode_status(&s, "");
         let old: Vec<&str> = line.split(SEP).take(14).collect();
         assert_eq!(decode_status(&old.join(&SEP.to_string())).unwrap().0.buds, None);
-        assert_eq!(short_name("AirPods Pro"), "AirPo...");
-        assert_eq!(short_name("Mouse"), "Mouse");
     }
 }

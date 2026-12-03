@@ -35,6 +35,12 @@
 //!   charging, byte 8 the percent (0 and 1 are placeholders after plugging in). Layout from
 //!   battery-hub (src/main/hid/drivers/rapoo.js) and HaloBattery (MIT, providers/rapoo.py, checked on
 //!   a VT7 there). Only listened to.
+//! * VT3S V2 on its 2.4 GHz receiver (PID 1464, cable 4664): the same report `07` on the 19-byte
+//!   FF00:0002 collection, level in byte 8. Captured on the mouse behind issue #647 at 10 %:
+//!   `07 20 02 B0 04 B0 04 01 0A 00 03 82 00 64 46 01 02 03 B5` - bytes 3..6 are the DPI
+//!   (1200 x 1200), bytes 13..14 the cable's pid (4664) and the last byte a counter that differs
+//!   between frames (B2, B3, B5). Charging is taken from byte 7 as on the models above (not seen
+//!   here). Only listened to.
 //!
 //! The push-only collections are only read, for a few seconds per poll: a mouse that is switched
 //! off sends nothing, so the last level stays shown (dimmed after the grace time) instead of a
@@ -53,8 +59,10 @@ const VT3SE: u16 = 0x189F;
 /// (mouse_tool, github.com/wjyugutou/mouse_tool, native/src/devices/vt9_air.rs, read only).
 /// 1215, 1233 and 1244 send it too (VT3 Pro, VT1 Pro Max with captures, VT3 Pro Max), as the
 /// original C++ BatteryHub reads them.
-const LISTENED: [(u16, &str); 5] =
-    [(VT9, "Rapoo VT9 PRO"), (0x1200, "Rapoo VT9 Air"), (0x1215, "Rapoo VT3 Pro"), (0x1233, "Rapoo VT1 Pro Max"), (0x1244, "Rapoo VT3 Pro Max")];
+const LISTENED: [(u16, &str); 6] =
+    [(VT9, "Rapoo VT9 PRO"), (0x1200, "Rapoo VT9 Air"), (0x1215, "Rapoo VT3 Pro"), (0x1233, "Rapoo VT1 Pro Max"), (0x1244, "Rapoo VT3 Pro Max"),
+    // The keyboard + mouse combo receiver: its owner captured the same frame (#1048).
+    (0x1235, "Rapoo mouse")];
 
 const HEADER: [u8; 2] = [0xBB, 0xB0];
 const REPORT_LEN: usize = 7;
@@ -102,7 +110,7 @@ pub fn decode_status(r: &[u8]) -> Option<(i32, bool)> {
 /// Hub's VT_nrf54L decoder reads it, documented by the original C++ BatteryHub (GPL-3.0,
 /// src/drivers/rapoo_protocol.h; #668, #851): low nibble of byte 1 = link (0..2), byte 7 = 1 on
 /// battery or 2 charging, byte 8 = level. Only listened to.
-const NORDIC: [(u16, u16, &str); 16] = [
+const NORDIC: [(u16, u16, &str); 18] = [
     (0x1412, 0x4612, "Rapoo VT3"),
     (0x1416, 0x4616, "Rapoo VT7 Max"),
     (0x1410, 0x4610, "Rapoo VT0"),
@@ -118,6 +126,8 @@ const NORDIC: [(u16, u16, &str); 16] = [
     (0x1466, 0x4666, "Rapoo VT9 V2"), // BatteryTray (MIT, passive_mice.rs); not tried here
     (0x1B06, 0x4B06, "Rapoo VT3 Max V2"),
     (0x1462, 0x4662, "Rapoo VT3 V2"), // #890, the reporter's frames
+    (0x1464, 0x4664, "Rapoo VT3S V2"), // #647, frames captured live on the mouse
+    (0x1460, 0x4660, "Rapoo mouse"), // #1078, the reporter's capture; bytes 13..14 name 4660
     // A 13-byte FF00:0002 with the same report; no cable id known (the original C++ BatteryHub 1.1.3,
     // from a report; not tried on hardware).
     (0x1214, 0x0000, "Rapoo mouse"),
@@ -405,6 +415,20 @@ mod tests {
         // #890: a VT3 V2 at 100 % on 24AE:1462.
         let vt3v2 = [0x07, 0x20, 0x04, 0xF0, 0x0A, 0xF0, 0x0A, 0x01, 0x64, 0x00, 0x03, 0x01, 0x00, 0x62, 0x46, 0x01, 0x02, 0x02, 0xBB];
         assert_eq!(decode_nordic(&vt3v2), Some((100, false)));
+    }
+
+    #[test]
+    fn vt3s_v2_captured_frames() {
+        // #647: a VT3S V2 on 24AE:1464, captured live at 10 % on the 2.4 GHz receiver.
+        let captured = [0x07u8, 0x20, 0x02, 0xB0, 0x04, 0xB0, 0x04, 0x01, 0x0A, 0x00, 0x03, 0x82, 0x00, 0x64, 0x46, 0x01, 0x02, 0x03, 0xB5];
+        assert_eq!(decode_nordic(&captured), Some((10, false)));
+        // Only the trailing counter differs between two frames a few seconds apart.
+        let mut later = captured;
+        later[18] = 0xB2;
+        assert_eq!(decode_nordic(&later), Some((10, false)));
+        // The unused counter must not turn a real reading into a rejection.
+        later[18] = 0x00;
+        assert_eq!(decode_nordic(&later), Some((10, false)));
     }
 
     #[test]

@@ -1,6 +1,8 @@
-//! MCHOSE X9 headset on its 2.4 GHz dongle (3837:6045), and the V9 Turbo+ (3837:600A), which answers
-//! the same read: `55 65 64 02` (100 %), matching M HUB, on its owner's hardware in HaloBattery
-//! (MIT, github.com/HeyOkay/HaloBattery) issue #193 / pull request #215.
+//! MCHOSE X9 headset on its 2.4 GHz dongle (3837:6045), the V9 Turbo+ (3837:600A) and the
+//! V9 Turbo (3837:600D), which answer the same read: `55 65 64 02` (100 %), matching M HUB, on
+//! its owner's hardware in HaloBattery (MIT, github.com/HeyOkay/HaloBattery) issue #193 / pull
+//! request #215. The V9 Turbo (3837:600D) was additionally checked on hardware: it reported 60 %,
+//! the same level M HUB showed for the headset.
 //!
 //! Protocol as documented by HeadsetControl (GPL-3.0, github.com/Sapd/HeadsetControl,
 //! lib/devices/mchose_x9.hpp: from a USB capture of M HUB, checked against its percentage); implemented
@@ -11,12 +13,16 @@
 //!
 //! The charging and full states are those of the same exchange on the ATK N9 V2 (atk_n9v2.rs); an X9
 //! sent `55 65 64 03` in the recording in issue #147. Other values (1A = headset off) are refused.
-//! Only this read is sent. Not tested on hardware by this project.
+//! Only this read is sent.
 use crate::device::{DeviceKind, DeviceStatus, PollContext};
 use crate::hid::HidDev;
 
 const VID: u16 = 0x3837;
-const MODELS: [(u16, &str, &str); 2] = [(0x6045, "mchose:x9", "MCHOSE X9"), (0x600A, "mchose:v9turbo", "MCHOSE V9 Turbo+")];
+const MODELS: [(u16, &str, &str); 3] = [
+    (0x6045, "mchose:x9", "MCHOSE X9"),
+    (0x600A, "mchose:v9turbo", "MCHOSE V9 Turbo+"),
+    (0x600D, "mchose:v9turbo600d", "MCHOSE V9 Turbo"),
+];
 const REQUEST: [u8; 3] = [0x55, 0x65, 0x01];
 const ON_BATTERY: u8 = 0x02;
 const CHARGING: u8 = 0x03;

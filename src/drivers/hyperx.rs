@@ -21,6 +21,8 @@ use crate::hid::{HidColl, HidDev};
 use crate::util::{Deadline, hex4};
 
 const VID: u16 = 0x03F0;
+/// Not confirmed: its owner's listen log shows the same collection and `0D 02 03 00` events (#791).
+const CLOUD_MIX_2: u16 = 0x0FAE;
 const HEADER: [u8; 5] = [0x0C, 0x02, 0x03, 0x01, 0x00];
 const CMD_BATTERY: u8 = 0x06;
 const EVENT: [u8; 4] = [0x0D, 0x02, 0x03, 0x00];
@@ -33,6 +35,7 @@ fn model(pid: u16) -> Option<&'static str> {
         0x06BE | 0x02CC => Some("HyperX Cloud III S Wireless"),
         // Same exchange, confirmed on the headset by adskiykrik (issue #313).
         0x03C6 => Some("HyperX Cloud Stinger 3 Wireless"),
+        CLOUD_MIX_2 => Some("HyperX Cloud MIX 2"),
         _ => None,
     }
 }
@@ -99,6 +102,9 @@ pub fn poll(ctx: &mut PollContext) {
             continue;
         }
         let found = colls.iter().find_map(query);
+        if pid == CLOUD_MIX_2 && !found.as_ref().is_some_and(|r| r.level.is_some()) {
+            continue;
+        }
         let base = DeviceStatus {
             key: format!("hyperx:{}", hex4(pid)),
             name: name.into(),

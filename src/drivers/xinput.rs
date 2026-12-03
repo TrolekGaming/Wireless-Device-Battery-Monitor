@@ -66,6 +66,8 @@ fn poll_wgi(ctx: &mut PollContext) -> (usize, usize) {
     let Ok(list) = RawGameController::RawGameControllers() else { return (0, 0) };
     let no_batt = xinput_no_battery_products();
     let (mut added, mut third) = (0, 0);
+    // Claimed after the loop: two identical pads are two entries (#1083).
+    let mut read = Vec::new();
     for i in 0..list.Size().unwrap_or(0) {
         let Ok(raw) = list.GetAt(i) else { continue };
         let vid = raw.HardwareVendorId().unwrap_or(0);
@@ -103,11 +105,14 @@ fn poll_wgi(ctx: &mut PollContext) -> (usize, usize) {
         };
         // Windows Gaming Input does not expose when it measured this report.
         ctx.out.push(s);
-        ctx.claim(vid, pid);
+        read.push((vid, pid));
         added += 1;
         if vid != 0x045E {
             third += 1;
         }
+    }
+    for (vid, pid) in read {
+        ctx.claim(vid, pid);
     }
     (added, third)
 }

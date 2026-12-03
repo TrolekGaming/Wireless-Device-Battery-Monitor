@@ -1,4 +1,4 @@
-//! SteelSeries wireless headsets and mice (VID 1038).
+//! SteelSeries wireless headsets, mice and one keyboard (VID 1038).
 //! Headset protocols follow HeadsetControl, mouse protocols rivalcfg (see the original steelseries.cpp).
 use crate::device::{DeviceKind, DeviceStatus, PollContext};
 use crate::hid::{HidColl, HidDev};
@@ -172,6 +172,28 @@ fn decode_nova(pid: u16, r: &[u8]) -> DeviceStatus {
     s
 }
 
+// ---- keyboards ---------------------------------------------------------------------------------
+
+/// Apex Pro Mini Wireless: input report `12 VV` on FFC1, read without sending a command. VV is
+/// coded as on rivalcfg's mice (bit 7 charging, (low bits - 1) * 5 %). Worked out from the owner's
+/// two `--listen` logs against SteelSeries GG's numbers (#146); not tried on hardware here.
+fn parse_apex(r: &[u8]) -> Option<(i32, bool)> {
+    let level = r.get(2)? & 0x7F;
+    (r.starts_with(&[0x00, 0x12]) && (1..=21).contains(&level)).then(|| ((i32::from(level) - 1) * 5, r[2] & 0x80 != 0))
+}
+
+fn apex_pro_mini(d: &HidDev, pid: u16) -> Option<DeviceStatus> {
+    let (percent, charging) = parse_apex(&d.get_input_report(0)?)?;
+    Some(DeviceStatus {
+        kind: DeviceKind::Keyboard,
+        // The current report is something else after other events; keep the last level meanwhile.
+        grace_sec: 3600,
+        percent,
+        charging,
+        ..headset(pid, "SteelSeries Apex Pro Mini Wireless")
+    })
+}
+
 // ---- mice --------------------------------------------------------------------------------------
 
 /// Sends `cmd` and returns the first input report that echoes it, resending every 100 ms within 1 s
@@ -312,6 +334,9 @@ type AcceptFn = fn(&HidColl) -> bool;
 fn page_ff43(c: &HidColl) -> bool {
     c.page() == 0xFF43 && c.usage() == 0x0202
 }
+fn page_ffc1(c: &HidColl) -> bool {
+    c.page() == 0xFFC1 && c.usage() == 0x0001
+}
 fn page_ffc0(c: &HidColl) -> bool {
     c.page() == 0xFFC0 && c.usage() == 0x0001
 }
@@ -348,6 +373,7 @@ fn models() -> Vec<(Vec<u16>, AcceptFn, PollFn)> {
         (vec![0x1830, 0x1872], iface3, rival),
         (vec![0x172B, 0x1726], iface0, rival),
         (vec![0x1880], iface2, rival_pro),
+        (vec![0x1624], page_ffc1, apex_pro_mini),
     ]
 }
 
@@ -378,6 +404,16 @@ pub fn poll(ctx: &mut PollContext) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn apex_pro_mini_reports() {
+        // The owner's: about 95 % in GG, then 80 %, then plugged in.
+        assert_eq!(parse_apex(&[0x00, 0x12, 0x13]), Some((90, false)));
+        assert_eq!(parse_apex(&[0x00, 0x12, 0x11]), Some((80, false)));
+        assert_eq!(parse_apex(&[0x00, 0x12, 0x91]), Some((80, true)));
+        assert_eq!(parse_apex(&[0x00, 0xBC, 0x00]), None);
+        assert_eq!(parse_apex(&[0x00, 0x12, 0x00]), None);
+    }
 
     // 00 B0 replies recorded from an Arctis Nova 3P Wireless (1038:2269).
     #[test]
